@@ -1,0 +1,464 @@
+using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Plugin.Services;
+
+namespace ForgePath;
+
+internal enum Phase { Idle, Plan, Navigate, OpenShop, Buy, WaitBuy, WaitGather, WaitCraft, WaitGearset, WaitTravel }
+internal sealed record RecipeStatus(RecipeInfo Recipe, bool Complete, bool Eligible, string? Blocked);
+internal sealed record TrainerView(int Level, bool LoggedIn, bool LogReady, int Total, int Completed,
+    IReadOnlyList<RecipeStatus> Rows, bool Artisan, bool Nav, bool Gather, bool GatherCompatible,
+    bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History);
+
+internal sealed class Trainer(
+    GameData data, Integrations ipc, Vendor vendor, Configuration config, IPlayerState player,
+    IClientState client, IObjectTable objects, ICondition condition, ICommandManager commands, IPluginLog log)
+{
+    private readonly Dictionary<uint,string> blocked = new();
+    private readonly HashSet<uint> notSold = [];
+    private readonly List<string> history = [];
+    private RecipeInfo? root;
+    private WorkStep? pending;
+    private Phase phase;
+    private ulong contentId;
+    private DateTime deadline;
+    private DateTime started;
+    private DateTime nextTick;
+    private DateTime nextScan;
+    private bool ownsArtisan, ownsGather, ownsNav, ownsTravel, busySeen, singleRecipe;
+    private uint travelDestination;
+    private uint desiredJob;
+    private int xpRepeats, beforeXp, beforeLevel;
+    private bool wasComplete;
+    private bool repeatRoot;
+    private int before;
+    private string status = "Open the crafting log once, then start the trainer.";
+    private int level;
+    private long spent;
+    private IReadOnlyList<RecipeStatus> rows = [];
+    public bool Running { get; private set; }
+    public bool Paused { get; private set; }
+    public TrainerView View { get; private set; } = new(0,false,false,0,0,[],false,false,false,false,false,false,false,"Idle","Waiting for login.","",0,[]);
+
+    public void Initialize()
+    {
+        data.Load();
+        Refresh();
+    }
+    public void CaptureSupplier()
+    {
+        if (vendor.Capture()) Say("Guild supplier position saved.");
+        else Say("Stand near Smydhaemr in the Blacksmiths' Guild, then capture the supplier.");
+        Publish();
+    }
+    public void RefreshNow() { nextScan = DateTime.MinValue; }
+    public void Start(uint? recipeId = null)
+    {
+        if (Running) return;
+        if (!player.IsLoaded || !client.IsLoggedIn || objects.LocalPlayer == null) { Say("Log into a character first."); return; }
+        if (!ipc.ArtisanLoaded) { Say("Enable Artisan first."); return; }
+        if (data.Level == 0) { Say("Unlock Blacksmith at the guild first."); return; }
+        if (ipc.ArtisanBusy || ipc.ArtisanStopped) { Say("Artisan is already busy or externally stopped. Finish/resume its work first."); return; }
+        Refresh();
+        if (!View.LogReady) { Say("Open the in-game Crafting Log once, then refresh."); return; }
+        blocked.Clear(); notSold.Clear(); history.Clear(); spent = 0; xpRepeats = 0;
+        root = recipeId is uint id ? data.Recipes.FirstOrDefault(r => r.Id == id) : null;
+        singleRecipe = recipeId.HasValue;
+        if (singleRecipe && (root == null || data.Complete(root.Id) || !data.Eligible(root)))
+        { root = null; Say("Select an unlocked, unfinished recipe."); return; }
+        repeatRoot = false;
+        contentId = player.ContentId;
+        Running = true; Paused = false;
+        phase = Phase.Plan;
+        Say("Training started. Checking live inventory and crafting log.");
+        Publish();
+    }
+    public void Stop(string reason = "Session ended. Start a new session to reset your budget and skips.")
+    {
+        StopOwned();
+        Running = false; Paused = false; phase = Phase.Idle; pending = null; root = null; singleRecipe = false;
+        Say(reason); Publish();
+    }
+    public void Pause(string reason = "Paused. Resume will recheck inventory without resetting budget or skips.")
+    {
+        if (!Running) return;
+        StopOwned();
+        Running = false; Paused = true; phase = Phase.Idle; pending = null;
+        Say(reason); Publish();
+    }
+
+    public void Resume()
+    {
+        if (!Paused || Running) return;
+        if (!player.IsLoaded || !client.IsLoggedIn || objects.LocalPlayer == null || player.ContentId != contentId)
+        { Stop("Cannot resume after changing characters. Start a new session."); return; }
+        if (!ipc.ArtisanLoaded || ipc.ArtisanBusy || ipc.ArtisanStopped)
+        { Say("Finish or resume Artisan's existing work before resuming ForgePath."); Publish(); return; }
+        Refresh();
+        if (!View.LogReady) { Say("Open the in-game Crafting Log once, then resume."); Publish(); return; }
+        Running = true; Paused = false; phase = Phase.Plan;
+        Say("Resumed. Checking live inventory."); Publish();
+    }
+
+    public void Skip()
+    {
+        if (!Running || root == null) return;
+        string name = root.Name;
+        BlockRoot("Skipped by player.", true);
+        Say($"Skipped {name}.");
+        Publish();
+    }
+    public void ClearBlocked() { blocked.Clear(); notSold.Clear(); Refresh(); Say("Cleared session skips."); Publish(); }
+
+    private void Say(string message)
+    {
+        status = message;
+        if (history.Count == 0 || !history[^1].EndsWith(message, StringComparison.Ordinal))
+            history.Add($"{DateTime.Now:HH:mm:ss}  {message}");
+        if (history.Count > 100) history.RemoveAt(0);
+    }
+    private void StopOwned()
+    {
+        void Try(Action action, string label)
+        {
+            try { action(); } catch (Exception ex) { log.Warning($"ForgePath could not stop {label}: {ex.Message}"); }
+        }
+        if (ownsTravel) Try(ipc.StopTravel, "Lifestream");
+        if (ownsNav) Try(ipc.StopNav, "vnavmesh");
+        if (ownsGather) Try(ipc.StopGather, "GatherBuddy Reborn");
+        if (ownsArtisan) Try(ipc.StopArtisan, "Artisan endurance");
+        Try(vendor.Close, "supplier shop");
+        ownsNav = ownsGather = ownsArtisan = ownsTravel = false;
+    }
+    private void BlockRoot(string why, bool forceSkip = false)
+    {
+        StopOwned();
+        if (root != null) blocked[root.Id] = why;
+        Say($"{root?.Name ?? "Queue"}: {why}");
+        pending = null; root = null; repeatRoot = false;
+        if (singleRecipe || (!config.SkipBlocked && !forceSkip)) { Running = false; phase = Phase.Idle; }
+        else phase = Phase.Plan;
+        nextScan = DateTime.MinValue;
+    }
+    private void SetPhase(Phase p, int seconds)
+    {
+        phase = p; started = DateTime.UtcNow; deadline = started.AddSeconds(seconds); busySeen = false;
+    }
+
+    public void Tick()
+    {
+        var now = DateTime.UtcNow;
+        if (now < nextTick) return;
+        nextTick = now.AddMilliseconds(350);
+        try
+        {
+            if (now >= nextScan)
+            {
+                nextScan = now.AddSeconds(3);
+                Refresh();
+            }
+            if (!Running) { Publish(); return; }
+            if (!player.IsLoaded || !client.IsLoggedIn || player.ContentId != contentId)
+            { Stop("Character logged out or changed. Automatic queue stopped."); return; }
+            if (condition.Any(ConditionFlag.InCombat, ConditionFlag.BoundByDuty, ConditionFlag.OccupiedInCutSceneEvent))
+            { Stop("Unsafe game state (combat, duty, or cutscene); queue stopped."); return; }
+            if (condition.Any(ConditionFlag.BetweenAreas, ConditionFlag.BetweenAreas51))
+            {
+                if (phase is not (Phase.WaitGather or Phase.WaitTravel)) { Pause("Zone transition detected. Resume after loading."); }
+                return; // GBR owns zone changes while gathering.
+            }
+            if (objects.LocalPlayer == null) return;
+            if (!ipc.ArtisanLoaded) { Stop("Artisan was unloaded."); return; }
+            if (phase != Phase.WaitGather && phase != Phase.WaitCraft && phase != Phase.WaitGearset &&
+                phase != Phase.WaitBuy && phase != Phase.WaitTravel && ipc.ArtisanBusy)
+            { status = "Waiting for Artisan to become idle."; Publish(); return; }
+
+            switch (phase)
+            {
+                case Phase.Plan: Plan(); break;
+                case Phase.Navigate: Navigate(now); break;
+                case Phase.OpenShop: OpenShop(now); break;
+                case Phase.Buy: Buy(now); break;
+                case Phase.WaitBuy: WaitBuy(now); break;
+                case Phase.WaitGather: WaitGather(now); break;
+                case Phase.WaitCraft: WaitCraft(now); break;
+                case Phase.WaitGearset: WaitGearset(now); break;
+                case Phase.WaitTravel: WaitTravel(now); break;
+            }
+            Publish();
+        }
+        catch (Exception ex)
+        {
+            log.Error(ex, "ForgePath queue error");
+            Stop($"Integration/game API error: {ex.GetBaseException().Message}");
+        }
+    }
+
+    private bool CanBuy(uint id) => config.AutoBuy && ipc.NavLoaded && data.VendorItems.Contains(id) && !notSold.Contains(id);
+    private bool CanGather(uint id) => config.AutoGather && ipc.GatherCompatible && data.GatherItems.Contains(id);
+    private bool CanCraft(RecipeInfo r) => data.Eligible(r) &&
+        (r.Job == GameData.BlacksmithJob || (config.AllowOtherCrafts && config.GearsetFor(r.Job) is >= 1 and <= 100));
+
+    private void Plan()
+    {
+        vendor.Close();
+        if (root != null && !repeatRoot && data.Complete(root.Id))
+        {
+            Say($"Crafting log confirmed: {root.Name}.");
+            root = null;
+            if (singleRecipe) { Stop("Selected recipe completed."); return; }
+            nextScan = DateTime.MinValue;
+        }
+        if (!singleRecipe && !config.ContinueAt100 && data.Level >= 100)
+        { Stop("Blacksmith level 100 reached! Enable 'finish log at level 100' to continue."); return; }
+        if (data.EmptySlots == 0) { Pause("Inventory is full. Free a bag slot and resume."); return; }
+        if (ipc.ArtisanStopped) { Stop("Artisan has an external stop request. Clear it in Artisan."); return; }
+        var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count, CanBuy, CanGather, CanCraft);
+        if (root == null)
+        {
+            // One first-time craft per recipe: prioritize recipes nearest current level.
+            var candidates = data.Recipes.Where(r => r.Level >= config.MinRecipeLevel && r.Level <= config.MaxRecipeLevel
+                && !blocked.ContainsKey(r.Id) && data.Eligible(r) && !data.Complete(r.Id))
+                .OrderByDescending(r => r.Level).ThenBy(r => r.Id).ToArray();
+            root = candidates.FirstOrDefault();
+            repeatRoot = false;
+            if (root == null && config.RepeatForExperience && data.Level < 100 && xpRepeats < config.MaxXpRepeats)
+            {
+                // Only when no unblocked first-time recipe is currently eligible. Prefer runnable repeat crafts.
+                root = data.Recipes.Where(r => r.Level >= config.MinRecipeLevel && r.Level <= config.MaxRecipeLevel &&
+                    data.Eligible(r) && data.Complete(r.Id) && !blocked.ContainsKey(r.Id) && r.Level >= data.Level - 10)
+                    .OrderByDescending(r => r.Level).ThenBy(r => r.Id)
+                    .FirstOrDefault(r => planner.Next(r).Kind != StepKind.Blocked);
+                repeatRoot = root != null;
+            }
+            if (root == null)
+            {
+                Stop(blocked.Count > 0
+                    ? "No runnable recipes remain. Check blocked reasons and unlocks, then restart."
+                    : "No eligible unfinished recipes. Unlock more recipes or enable optional repeat XP crafting.");
+                return;
+            }
+            Say($"{(repeatRoot ? "XP repeat" : "Next unfinished recipe")}: {root.Name} (Lv. {root.Level}).");
+        }
+
+        pending = planner.Next(root);
+        if (pending.Kind == StepKind.Blocked) { BlockRoot(pending.Message); return; }
+        switch (pending.Kind)
+        {
+            case StepKind.Craft:
+                var recipe = pending.Recipe!;
+                if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent)) return;
+                if (ipc.ArtisanBusy) return;
+                if (data.CurrentJob != recipe.Job)
+                {
+                    int gearset = config.GearsetFor(recipe.Job);
+                    if (gearset is < 1 or > 100)
+                    { Pause($"Switch to {JobName(recipe.Job)} manually or configure a gearset, then resume."); return; }
+                    desiredJob = recipe.Job;
+                    commands.ProcessCommand($"/gearset change {gearset}");
+                    SetPhase(Phase.WaitGearset, 15);
+                    Say($"Switching to {JobName(recipe.Job)} gearset #{gearset}.");
+                    return;
+                }
+                wasComplete = data.Complete(recipe.Id);
+                before = data.Count(recipe.ResultId);
+                beforeXp = data.Experience; beforeLevel = data.Level;
+                ownsArtisan = true; // Stop best-effort even if the IPC throws after accepting.
+                ipc.Craft(recipe.Id);
+                Say(pending.Message);
+                SetPhase(Phase.WaitCraft, 240);
+                break;
+            case StepKind.Buy:
+                SetPhase(Phase.Navigate, 110);
+                Say(pending.Message);
+                break;
+            case StepKind.Gather:
+                if (ipc.GatherBusy) { Stop("GatherBuddy Reborn already has an active job; finish it before starting ForgePath."); return; }
+                if (ipc.NavBusy) { Stop("vnavmesh is already moving; stop the unrelated route first."); return; }
+                if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent)) return;
+                ownsGather = true;
+                ipc.StartGather($"ForgePath-{root.Id}", pending.Material!.ItemId, pending.Quantity);
+                Say(pending.Message + $" Target total: {pending.Quantity}.");
+                SetPhase(Phase.WaitGather, 1800);
+                break;
+        }
+    }
+    private void Navigate(DateTime now)
+    {
+        if (client.TerritoryType != vendor.Zone)
+        {
+            // vnavmesh paths within a territory, not across loading screens.
+            // Optional Lifestream handles the city teleport/aethernet; no world travel.
+            if (!config.UseLifestream || !ipc.TravelLoaded)
+            {
+                Pause("Travel to Limsa Lominsa Upper Decks (The Aftcastle aethernet shard), then Resume. vnavmesh will walk to Smydhaemr.");
+                return;
+            }
+            if (ipc.TravelBusy || ipc.NavBusy)
+            { Pause("Lifestream or vnavmesh already has unrelated travel work. Finish it and resume."); return; }
+            if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent)) return;
+            travelDestination = client.TerritoryType == 129 ? 128u : 129u;
+            ownsTravel = true;
+            ipc.Travel(travelDestination == 128 ? "Aftcastle" : "tp Limsa Lominsa");
+            SetPhase(Phase.WaitTravel, 150);
+            Say(travelDestination == 128 ? "Taking the Aftcastle aethernet shard." : "Teleporting to Limsa Lominsa (teleport fees are separate).");
+            return;
+        }
+        if (vendor.InRange)
+        {
+            if (ownsNav) ipc.StopNav();
+            ownsNav = false;
+            if (vendor.Capture()) { /* capture is saved through the configuration button */ }
+            vendor.Interact();
+            SetPhase(Phase.OpenShop, 15);
+            Say("Opening Smydhaemr's guild shop.");
+            return;
+        }
+        if (now >= deadline) { BlockRoot("Guild supplier path timed out."); return; }
+        if (!ipc.NavLoaded) { BlockRoot("vnavmesh unloaded."); return; }
+        if (!ipc.NavReady) { status = "Waiting for vnavmesh to build the current map."; return; }
+        if (ownsNav)
+        {
+            if (!ipc.NavBusy && now - started > TimeSpan.FromSeconds(4))
+                BlockRoot("vnavmesh stopped before reaching the supplier. Move closer or capture the supplier position.");
+            return;
+        }
+        if (ipc.NavBusy) { Stop("vnavmesh already has an unrelated path."); return; }
+        if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent)) return;
+        if (vendor.Position is not { } position)
+        { Pause("Supplier location not in game data. Stand near Smydhaemr, click Capture supplier, then Resume."); return; }
+        ownsNav = true;
+        if (!ipc.MoveNear(position)) { BlockRoot("vnavmesh could not start the supplier route."); return; }
+        started = now;
+        Say("Walking to Blacksmiths' Guild supplier with vnavmesh.");
+    }
+    private void OpenShop(DateTime now)
+    {
+        if (vendor.Ready) { SetPhase(Phase.Buy, 15); return; }
+        if (now >= deadline) BlockRoot("Guild shop did not open or could not be safely identified.");
+    }
+    private void Buy(DateTime now)
+    {
+        if (pending?.Material is not { } material) { BlockRoot("No pending purchase."); return; }
+        int shortage = Math.Min(99, Math.Max(0, pending.InventoryTarget - data.Count(material.ItemId)));
+        if (shortage == 0) { phase = Phase.Plan; return; }
+        before = data.Count(material.ItemId);
+        var result = vendor.Buy(material.ItemId, shortage, Math.Max(0, config.GilBudget - spent), config.MaxUnitPrice, data.Gil);
+        if (result.Pending && now < deadline) return;
+        if (result.NotSold)
+        {
+            notSold.Add(material.ItemId); vendor.Close();
+            phase = Phase.Plan; Say($"{material.Name} not listed at supplier. Trying other sources."); return;
+        }
+        if (!result.Submitted)
+        {
+            if (result.Message.Contains("budget", StringComparison.OrdinalIgnoreCase))
+            {
+                notSold.Add(material.ItemId);
+                vendor.Close(); phase = Phase.Plan;
+                Say($"{material.Name}: {result.Message} Trying other material sources.");
+                return;
+            }
+            BlockRoot(result.Message); return;
+        }
+        // Reserve max submitted price immediately, even if confirmation is cancelled or delayed.
+        spent += result.Cost;
+        Say(result.Message);
+        SetPhase(Phase.WaitBuy, 25);
+    }
+    private void WaitBuy(DateTime now)
+    {
+        if (pending?.Material is not { } item) { BlockRoot("Purchase target lost."); return; }
+        if (data.Count(item.ItemId) > before)
+        { vendor.Close(); Say($"Inventory confirmed purchase of {item.Name}."); phase = Phase.Plan; return; }
+        if (now >= deadline) BlockRoot("Purchase did not increase inventory. Check shop confirmation, inventory and gil.");
+    }
+    private void WaitGather(DateTime now)
+    {
+        if (pending?.Material is not { } item) { BlockRoot("Gathering target lost."); return; }
+        if (data.Count(item.ItemId) >= pending.Quantity)
+        {
+            ipc.StopGather(); ownsGather = false;
+            Say($"Gathering confirmed: {item.Name} ({data.Count(item.ItemId)} available).");
+            phase = Phase.Plan; return;
+        }
+        if (!ipc.GatherCompatible) { BlockRoot("GatherBuddy Reborn was unloaded or its bridge changed."); return; }
+        if (now >= deadline || (!ipc.GatherActive && now - started > TimeSpan.FromSeconds(12)))
+            BlockRoot($"GatherBuddy did not reach the required inventory for {item.Name}; check your gathering level, unlocks and GBR status.");
+        else status = $"Gathering {item.Name}: {data.Count(item.ItemId)} / {pending.Quantity}.";
+    }
+    private void WaitCraft(DateTime now)
+    {
+        if (pending?.Recipe is not { } recipe) { BlockRoot("Craft target lost."); return; }
+        bool busy = ipc.ArtisanBusy;
+        busySeen |= busy;
+        bool marked = !wasComplete && data.Complete(recipe.Id);
+        bool output = data.Count(recipe.ResultId) > before;
+        if (!busy && now - started >= TimeSpan.FromSeconds(3) && (marked || output))
+        {
+            ownsArtisan = false;
+            if (root?.Id == recipe.Id && !repeatRoot && !data.Complete(recipe.Id))
+            {
+                BlockRoot("Item appeared but the crafting log did not mark completion; inspect this recipe before retrying.");
+                return;
+            }
+            Say(marked ? $"Crafting log confirmed: {recipe.Name}." : $"Inventory confirmed craft: {recipe.Name}.");
+            if (repeatRoot && root?.Id == recipe.Id)
+            {
+                xpRepeats++;
+                if (data.Level == beforeLevel && data.Experience <= beforeXp)
+                { BlockRoot("Repeat craft gave no observable Blacksmith XP; avoiding futile repeats."); return; }
+                root = null; repeatRoot = false;
+            }
+            nextScan = DateTime.MinValue; phase = Phase.Plan; return;
+        }
+        if (now >= deadline || (!busy && now - started > TimeSpan.FromSeconds(busySeen ? 15 : 25)))
+            BlockRoot("Artisan did not confirm a successful craft. Check gear, durability, solver and unlocks.");
+        else status = $"Artisan crafting {recipe.Name}…";
+    }
+    private void WaitTravel(DateTime now)
+    {
+        if (!ipc.TravelLoaded) { Pause("Lifestream unloaded during travel. Travel manually and resume."); return; }
+        if (client.TerritoryType == travelDestination && !ipc.TravelBusy)
+        {
+            ownsTravel = false;
+            SetPhase(Phase.Navigate, 110);
+            return;
+        }
+        if (now >= deadline || (!ipc.TravelBusy && now - started > TimeSpan.FromSeconds(20)))
+        {
+            Pause("Travel did not arrive at the intended zone. Check attunement or travel manually to The Aftcastle, then resume.");
+        }
+    }
+    private void WaitGearset(DateTime now)
+    {
+        if (data.CurrentJob == desiredJob) { phase = Phase.Plan; return; }
+        if (now >= deadline) Pause("Gearset change failed. Check the configured gearset number, then resume.");
+    }
+
+    internal static string JobName(uint job) => job switch
+    {
+        8 => "Carpenter", 9 => "Blacksmith", 10 => "Armorer", 11 => "Goldsmith",
+        12 => "Leatherworker", 13 => "Weaver", 14 => "Alchemist", 15 => "Culinarian", _ => "Crafter"
+    };
+
+    private void Refresh()
+    {
+        if (!player.IsLoaded || !client.IsLoggedIn || condition.Any(ConditionFlag.BetweenAreas,ConditionFlag.BetweenAreas51))
+        { level = 0; rows = []; return; }
+        level = data.Level;
+        rows = data.Recipes.Select(r => new RecipeStatus(r, data.Complete(r.Id), data.Eligible(r), blocked.GetValueOrDefault(r.Id))).ToArray();
+        Publish();
+    }
+    private unsafe void Publish()
+    {
+        bool logReady = false;
+        if (player.IsLoaded && client.IsLoggedIn)
+        {
+            var note = FFXIVClientStructs.FFXIV.Client.Game.UI.RecipeNote.Instance();
+            logReady = note != null && note->IsRecipeListReady;
+        }
+        View = new TrainerView(level, player.IsLoaded && client.IsLoggedIn, logReady, rows.Count,
+            rows.Count(r => r.Complete), rows, ipc.ArtisanLoaded, ipc.NavLoaded, ipc.GatherLoaded, ipc.GatherCompatible,
+            Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray());
+    }
+}

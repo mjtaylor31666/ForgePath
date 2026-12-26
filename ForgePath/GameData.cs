@@ -1,0 +1,114 @@
+using Dalamud.Game;
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.Game.UI;
+using Lumina.Excel.Sheets;
+using System.Numerics;
+
+namespace ForgePath;
+
+internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
+{
+    internal const uint BlacksmithJob = 9;
+    internal const uint CraftType = 1;
+    public List<RecipeInfo> Recipes { get; } = [];
+    public List<RecipeInfo> AllRecipes { get; } = [];
+    public HashSet<uint> VendorItems { get; } = [];
+    public HashSet<uint> GatherItems { get; } = [];
+    public uint VendorId { get; private set; }
+    public uint VendorZone { get; private set; }
+    public Vector3? VendorPosition { get; private set; }
+
+    // The guild supplier's documented wares; always checked again against the live shop.
+    private static readonly HashSet<string> VendorNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Copper Ore", "Tin Ore", "Ragstone Whetstone", "Brass Ingot", "Bronze Plate",
+        "Maple Lumber", "Ash Lumber", "Undyed Hempen Cloth", "Undyed Cotton Cloth",
+        "Leather", "Hard Leather", "Bone Chip", "Ram Horn", "Fish Oil",
+        "Jellyfish Humours", "Animal Glue", "Clove Oil"
+    };
+
+    public void Load()
+    {
+        Recipes.Clear(); AllRecipes.Clear(); VendorItems.Clear(); GatherItems.Clear();
+        // Normal leveling notebook divisions. Recipes outside this notebook are not
+        // claimed to be missing first-time log entries (e.g. master/expert recipes).
+        var notebook = data.GetExcelSheet<RecipeNotebookList>();
+        var recipeSheet = data.GetExcelSheet<Recipe>();
+        var ids = new HashSet<uint>();
+        for (uint craft = 0; craft < 8; craft++)
+        for (uint division = 0; division < 40; division++)
+        {
+            if (!notebook.TryGetRow(craft * 40 + division, out var row)) continue;
+            for (int i = 0; i < row.Count && i < row.Recipe.Count; i++)
+                if (row.Recipe[i].RowId != 0) ids.Add(row.Recipe[i].RowId);
+        }
+        foreach (uint id in ids)
+        {
+            if (id > ushort.MaxValue || !recipeSheet.TryGetRow(id, out var r)) continue;
+            if (r.CraftType.RowId > 7 || !r.ItemResult.IsValid || !r.RecipeLevelTable.IsValid) continue;
+            int level = r.RecipeLevelTable.Value.ClassJobLevel;
+            if (level is < 1 or > 100 || r.ItemResult.RowId == 0 || r.SecretRecipeBook.RowId != 0) continue;
+            var needs = new List<Need>();
+            for (int i = 0; i < r.Ingredient.Count; i++)
+            {
+                int amount = r.AmountIngredient[i];
+                var item = r.Ingredient[i];
+                if (amount <= 0 || item.RowId == 0 || !item.IsValid) continue;
+                needs.Add(new Need(item.RowId, item.Value.Name.ToString(), amount));
+            }
+            if (needs.Count == 0) continue;
+            var info = new RecipeInfo(id, r.ItemResult.Value.Name.ToString(), level, r.ItemResult.RowId,
+                Math.Max(1, (int)r.AmountResult), needs, r.CraftType.RowId + 8);
+            AllRecipes.Add(info);
+            if (r.CraftType.RowId == CraftType) Recipes.Add(info);
+        }
+        if (Recipes.Count == 0) throw new InvalidOperationException("No normal Blacksmith notebook recipes were found. Check the game/API version.");
+        Recipes.Sort((a,b) => a.Level == b.Level ? a.Id.CompareTo(b.Id) : a.Level.CompareTo(b.Level));
+
+        foreach (var item in data.GetExcelSheet<Item>(ClientLanguage.English))
+            if (VendorNames.Contains(item.Name.ToString())) VendorItems.Add(item.RowId);
+        foreach (var item in data.GetExcelSheet<GatheringItem>())
+            if (item.Item.RowId != 0) GatherItems.Add(item.Item.RowId);
+
+        // Resolve NPC and position by game data instead of hard-coding world-space coordinates.
+        var npc = data.GetExcelSheet<ENpcResident>(ClientLanguage.English)
+            .FirstOrDefault(x => x.Singular.ToString().Equals("Smydhaemr", StringComparison.OrdinalIgnoreCase));
+        VendorId = npc.RowId != 0 ? npc.RowId : 1000996u;
+        if (VendorId != 0)
+        {
+            foreach (var loc in data.GetExcelSheet<Lumina.Excel.Sheets.Level>())
+            {
+                if (loc.Object.RowId != VendorId || loc.Territory.RowId != 128) continue;
+                VendorZone = loc.Territory.RowId;
+                VendorPosition = new Vector3(loc.X, loc.Y, loc.Z);
+                break;
+            }
+        }
+        // Limsa Lominsa Upper Decks; if a Level entry is absent, capture the visible NPC once.
+        if (VendorZone == 0) VendorZone = 128;
+    }
+
+    public int LevelFor(uint jobId) => player.IsLoaded && data.GetExcelSheet<ClassJob>().TryGetRow(jobId, out var job)
+        ? player.GetClassJobLevel(job) : 0;
+    public int Experience => player.IsLoaded && data.GetExcelSheet<ClassJob>().TryGetRow(BlacksmithJob, out var job)
+        ? player.GetClassJobExperience(job) : 0;
+    public int Level => LevelFor(BlacksmithJob);
+    public uint CurrentJob => player.IsLoaded ? player.ClassJob.RowId : 0;
+    public bool IsBlacksmith => CurrentJob == BlacksmithJob;
+    public bool Complete(uint id) => player.IsLoaded && QuestManager.IsRecipeComplete(id);
+    public bool Eligible(RecipeInfo recipe)
+    {
+        if (!player.IsLoaded || recipe.Level > LevelFor(recipe.Job) || recipe.Id > ushort.MaxValue) return false;
+        var note = RecipeNote.Instance();
+        return note != null && note->IsRecipeListReady && note->IsRecipeUnlocked((ushort)recipe.Id);
+    }
+    public int Count(uint itemId)
+    {
+        var inventory = InventoryManager.Instance();
+        return inventory == null ? 0 : inventory->GetInventoryItemCount(itemId, false, false, false)
+             + inventory->GetInventoryItemCount(itemId, true, false, false);
+    }
+    public uint Gil { get { var inv = InventoryManager.Instance(); return inv != null ? inv->GetGil() : 0; } }
+    public uint EmptySlots { get { var inv = InventoryManager.Instance(); return inv != null ? inv->GetEmptySlotsInBag() : 0; } }
+}

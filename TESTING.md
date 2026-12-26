@@ -1,0 +1,25 @@
+# Verification checklist
+
+**Current state: source reviewed and packaged; no actual C# compiler/Dalamud game installation in the creation workspace.** The following checks are provided for the first GitHub build and live validation. No successful compile or in-game support claim should be inferred before running them.
+
+## Automated build checks
+
+- [ ] `dotnet run --project Tests/ForgePath.Tests.csproj -c Release`: all planner checks pass.
+- [ ] `dotnet build ForgePath/ForgePath.csproj -c Release -p:Platform=x64`: compiles against the matching Dalamud API.
+- [ ] `scripts/Build.ps1`: validates generated package includes `ForgePath.dll` and `ForgePath.json`.
+- [ ] GitHub workflow completes successfully.
+- [ ] Verify manifest assembly version, API level and repository URL.
+- [ ] Test with the user's installed dependency versions before publishing.
+
+## In-game acceptance tests
+
+1. Open normal crafting log on a Blacksmith character. Open `/forgepath`. Compare level, at least ten completed checks and unfinished recipes against the real game UI. Confirm completed recipes are not shown and increasing job level changes locked status.
+2. Use Craft This Recipe for an inexpensive unfinished Level 1–5 recipe with materials already on hand. Confirm only one synth is submitted to Artisan and the completion mark changes.
+3. Select an unfinished recipe missing a low-tier item sold by Smydhaemr. Start within the Upper Decks, verify navigation targets the actual guild supplier. Confirm exactly the shortage is purchased, then the inventory is rechecked. Repeat with a zero budget and with an unrelated shop open; no purchase should be submitted.
+4. Try a gatherable ingredient not sold by the supplier. Confirm GBR's temporary list contains the correct item and inventory target; existing lists restore on stop or completion. Check return to the Blacksmith gearset and craft only when inventory has increased enough.
+5. Try a missing Blacksmith-made intermediate. Verify child recipe first, then parent. Enable another job only with a valid gearset and sufficient level; verify the job switch and child output, then the Blacksmith root.
+6. Test skip, pause/resume and end session during each phase. Confirm no new work is dispatched after pausing and that spending and skips are preserved on resume. In-flight external actions may finish.
+7. Test with no dependency installed, incompatible GBR version, locked gathering node, full inventory, Artisan already busy, missing recipe unlock, combat and a zone transition. Confirm clear status and no repeated blind retries.
+8. With manual travel, verify pause outside Upper Decks and resume at Aftcastle. If optional Lifestream is enabled, verify the Limsa/Aftcastle route and no world changes.
+9. Check XP repeat limit and no-XP protection; check stop at level 100 and the optional finish-log setting.
+10. Manually inspect a released custom-repository entry and test the raw repository URL in a compatible Dalamud client.

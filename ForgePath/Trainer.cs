@@ -3,18 +3,26 @@ using Dalamud.Plugin.Services;
 
 namespace ForgePath;
 
-internal enum Phase { Idle, Plan, SwitchForScan, OpenLog, PrepareCraft, LeaveMenu, Navigate, LandForShop, OpenShop, Buy, WaitBuy, WaitGather, WaitMaterials, WaitCraft, WaitGearset, WaitTravel }
+internal enum Phase { Idle, Plan, SwitchForScan, OpenLog, PrepareCraft, LeaveMenu, Navigate, LandForShop, OpenShop, Buy, WaitBuy, MarketSearch, WaitMarket, WaitMarketBuy, WaitGather, WaitMaterials, WaitCraft, WaitGearset, WaitTravel }
 internal sealed record RecipeStatus(RecipeInfo Recipe, bool Complete, bool Eligible, string? Blocked);
 internal sealed record TrainerView(int Level, bool LoggedIn, bool LogReady, int Total, int Completed,
     IReadOnlyList<RecipeStatus> Rows, bool Artisan, bool Nav, bool Gather, bool GatherCompatible,
-    bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History, MaterialReport? Materials = null, int GearCondition = -1, bool ArtisanRepairEnabled = false, uint CurrentJob = 0, bool BlacksmithNotebookReady = false, string ShoppingVendor = "", int ShoppingRemaining = 0, int ShoppingTotal = 0);
+    bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History, MaterialReport? Materials = null, int GearCondition = -1, bool ArtisanRepairEnabled = false, uint CurrentJob = 0, bool BlacksmithNotebookReady = false, string ShoppingVendor = "", int ShoppingRemaining = 0, int ShoppingTotal = 0, long MarketSpent = 0);
 
 internal sealed class Trainer(
-    GameData data, Integrations ipc, Vendor vendor, CraftingMenu menu, Configuration config, IPlayerState player,
+    GameData data, Integrations ipc, Vendor vendor, MarketBoard market, CraftingMenu menu, Configuration config, IPlayerState player,
     IClientState client, IObjectTable objects, ICondition condition, ICommandManager commands, IPluginLog log)
 {
     private readonly Dictionary<uint,string> blocked = new();
     private readonly HashSet<uint> notSold = [];
+    private readonly HashSet<uint> marketFailed = [];
+    private readonly HashSet<uint> failedSubcrafts = [];
+    private ShopRoute? marketRoute;
+    private bool marketRouteChecked;
+    private long marketSpent;
+    private int marketExtraUsed;
+    private uint marketLine;
+
     private readonly HashSet<(uint Item, uint Npc, uint Shop, uint Zone)> rejectedShops = [];
     private readonly Dictionary<uint, ShopRoute?> shopRoutes = [];
     private IReadOnlyList<ShopTeleport> shopTeleports = [];
@@ -89,7 +97,7 @@ internal sealed class Trainer(
     {
         if (Running) { InspectMaterials(null); return; }
         if (!data.LogReady) { Say("Open the in-game crafting log to preview recipes."); Publish(); return; }
-        var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count, CanBuy, CanGather, CanCraft);
+        var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count, CanBuy, CanGather, CanCraft, CanMarket);
         var candidates = Candidates();
         inspectedRecipe = ChooseRoot(planner, candidates);
         if (inspectedRecipe == null) Say("No eligible unfinished recipes to preview.");
@@ -123,7 +131,7 @@ internal sealed class Trainer(
     }
     private MaterialReport BuildMaterials(RecipeInfo recipe) =>
         new MaterialPlanner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count,
-            CanBuy, CanGather, IsGatherable, CanCraft).Build(recipe);
+            CanBuy, CanGather, IsGatherable, CanCraft, CanMarket).Build(recipe);
     private void UpdateMaterials()
     {
         if (!player.IsLoaded || !client.IsLoggedIn) { materialReport = null; return; }
@@ -139,7 +147,7 @@ internal sealed class Trainer(
         if (data.Level == 0) { Say("Unlock Blacksmith at the guild first."); return; }
         if (ipc.ArtisanBusy || ipc.ArtisanStopped) { Say("Artisan is already busy or externally stopped. Finish/resume its work first."); return; }
         Refresh();
-        blocked.Clear(); notSold.Clear(); rejectedShops.Clear(); shopRoutes.Clear(); nextTeleportScan = DateTime.MinValue; failedGather.Clear(); gatherFailures.Clear(); retriedCrafts.Clear(); gearsets.Clear(); gatherBatch.Clear(); history.Clear(); spent = 0; xpRepeats = 0;
+        blocked.Clear(); notSold.Clear(); rejectedShops.Clear(); shopRoutes.Clear(); nextTeleportScan = DateTime.MinValue; failedGather.Clear(); gatherFailures.Clear(); retriedCrafts.Clear(); gearsets.Clear(); gatherBatch.Clear(); history.Clear(); spent = marketSpent = 0; marketFailed.Clear(); failedSubcrafts.Clear(); xpRepeats = 0;
         inspectedRecipe = lastMaterialRecipe = null; materialReport = pendingMaterialReport = waitingMaterialReport = null;
         gatherableCache.Clear();
         root = recipeId is uint id ? data.Recipes.FirstOrDefault(r => r.Id == id) : null;
@@ -188,7 +196,7 @@ internal sealed class Trainer(
         Say($"Skipped {name}.");
         Publish();
     }
-    public void ClearBlocked() { blocked.Clear(); notSold.Clear(); rejectedShops.Clear(); shopRoutes.Clear(); nextTeleportScan = DateTime.MinValue; failedGather.Clear(); gatherFailures.Clear(); retriedCrafts.Clear(); gearsets.Clear(); gatherableCache.Clear(); if (Running && phase == Phase.WaitMaterials) waitingExternalOnly = true; Refresh(); Say("Cleared session skips and material retries."); Publish(); }
+    public void ClearBlocked() { marketFailed.Clear(); failedSubcrafts.Clear(); blocked.Clear(); notSold.Clear(); rejectedShops.Clear(); shopRoutes.Clear(); nextTeleportScan = DateTime.MinValue; failedGather.Clear(); gatherFailures.Clear(); retriedCrafts.Clear(); gearsets.Clear(); gatherableCache.Clear(); if (Running && phase == Phase.WaitMaterials) waitingExternalOnly = true; Refresh(); Say("Cleared session skips and material retries."); Publish(); }
 
     private void Say(string message)
     {
@@ -253,7 +261,7 @@ internal sealed class Trainer(
             if (objects.LocalPlayer == null) return;
             if (!ipc.ArtisanLoaded) { Stop("Artisan was unloaded."); return; }
             if (phase != Phase.WaitGather && phase != Phase.WaitCraft && phase != Phase.WaitGearset &&
-                phase != Phase.WaitBuy && phase != Phase.WaitTravel && phase != Phase.OpenLog &&
+                phase != Phase.WaitBuy && phase != Phase.WaitMarketBuy && phase != Phase.WaitTravel && phase != Phase.OpenLog &&
                 phase != Phase.PrepareCraft && phase != Phase.LeaveMenu && phase != Phase.WaitMaterials && ipc.ArtisanBusy)
             { status = "Waiting for Artisan to become idle."; Publish(); return; }
 
@@ -269,6 +277,9 @@ internal sealed class Trainer(
                 case Phase.OpenShop: OpenShop(now); break;
                 case Phase.Buy: Buy(now); break;
                 case Phase.WaitBuy: WaitBuy(now); break;
+                case Phase.MarketSearch: SearchMarket(now); break;
+                case Phase.WaitMarket: WaitMarket(now); break;
+                case Phase.WaitMarketBuy: WaitMarketBuy(now); break;
                 case Phase.WaitGather: WaitGather(now); break;
                 case Phase.WaitMaterials: WaitMaterials(now); break;
                 case Phase.WaitCraft: WaitCraft(now); break;
@@ -288,7 +299,7 @@ internal sealed class Trainer(
     private bool VendorReachable => config.AutoBuy && ipc.NavLoaded && ShoppingBudget > 0;
     private void RefreshShopRoutes()
     {
-        shopRoutes.Clear();
+        shopRoutes.Clear(); marketRouteChecked = false; marketRoute = null;
         if (!config.AutoTeleportToShops) { shopTeleports = []; return; }
         if (DateTime.UtcNow < nextTeleportScan) return;
         nextTeleportScan = DateTime.UtcNow.AddSeconds(15);
@@ -303,6 +314,20 @@ internal sealed class Trainer(
         return route;
     }
     private bool CanBuy(uint id) => RouteFor(id) != null;
+    private long MarketBudget => Math.Max(0, Math.Min(ShoppingBudget, config.MarketBudget - marketSpent));
+    private ShopRoute? MarketRoute()
+    {
+        if (!config.AutoMarket || !ipc.NavLoaded || MarketBudget <= 0 || condition[ConditionFlag.OnFreeTrial]) return null;
+        if (!marketRouteChecked)
+        {
+            marketRouteChecked = true;
+            marketRoute = vendor.FindMarketRoute(config.AutoTeleportToShops ? shopTeleports : [],
+                Math.Min(ShoppingBudget, MarketBudget));
+        }
+        return marketRoute;
+    }
+    private bool CanMarket(uint id) => !marketFailed.Contains(id) && config.MarketMaxUnitPrice > 0 &&
+        data.Marketable(id) && MarketRoute() != null;
     private bool IsGatherable(uint id)
     {
         if (gatherableCache.TryGetValue(id, out bool value)) return value;
@@ -317,7 +342,7 @@ internal sealed class Trainer(
             gearsets[job] = result = data.ResolveGearset(job, config.GearsetFor(job));
         return result;
     }
-    private bool CanCraft(RecipeInfo r) => data.Eligible(r) &&
+    private bool CanCraft(RecipeInfo r) => !failedSubcrafts.Contains(r.Id) && data.Eligible(r) &&
         (r.Job == GameData.BlacksmithJob || (config.AllowOtherCrafts &&
             (data.CurrentJob == r.Job || ResolveGearset(r.Job) > 0)));
     private WorkStep PlanNext(Planner planner, RecipeInfo recipe) =>
@@ -337,7 +362,8 @@ internal sealed class Trainer(
             .Select(r => (Recipe: r, Step: planner.Next(r))).ToArray();
         return ranked.FirstOrDefault(x => x.Step.Kind == StepKind.Craft).Recipe ??
             ranked.FirstOrDefault(x => x.Step.Kind == StepKind.Buy).Recipe ??
-            ranked.FirstOrDefault(x => x.Step.Kind == StepKind.Gather).Recipe ?? first;
+            ranked.FirstOrDefault(x => x.Step.Kind == StepKind.Gather).Recipe ??
+            ranked.FirstOrDefault(x => x.Step.Kind == StepKind.Market).Recipe ?? first;
     }
 
     private void Plan()
@@ -384,7 +410,7 @@ internal sealed class Trainer(
         { Stop("Blacksmith level 100 reached! Enable 'finish log at level 100' to continue."); return; }
         if (data.EmptySlots == 0) { Pause("Inventory is full. Free a bag slot and resume."); return; }
         if (ipc.ArtisanStopped) { Stop("Artisan has an external stop request. Clear it in Artisan."); return; }
-        var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count, CanBuy, CanGather, CanCraft);
+        var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count, CanBuy, CanGather, CanCraft, CanMarket);
         if (root == null)
         {
             // One first-time craft per recipe: prioritize recipes nearest current level.
@@ -416,7 +442,7 @@ internal sealed class Trainer(
         }
 
         pending = PlanNext(planner, root);
-        pendingMaterialReport = config.AutoBuy && config.BatchPurchases || pending.Kind is StepKind.Gather or StepKind.Buy or StepKind.Blocked
+        pendingMaterialReport = config.AutoBuy && config.BatchPurchases || pending.Kind is StepKind.Gather or StepKind.Buy or StepKind.Market or StepKind.Blocked
             ? BuildMaterials(root) : null;
         if (pending.Kind == StepKind.Blocked)
         {
@@ -424,7 +450,8 @@ internal sealed class Trainer(
             { HoldForMaterials(pending.Message); return; }
             BlockRoot(pending.Message); return;
         }
-        PrepareShopping(planner);
+        if (pending.Kind == StepKind.Market) PrepareMarketShopping();
+        else PrepareShopping(planner);
         if (pending.Kind == StepKind.Craft && pending.Recipe is { } recipe && data.CurrentJob == recipe.Job)
         {
             SetPhase(Phase.PrepareCraft, 25);
@@ -453,7 +480,8 @@ internal sealed class Trainer(
                 SwitchJob(recipe.Job);
                 return;
             case StepKind.Buy:
-                if (shoppingVisit == null) { phase = Phase.Plan; return; }
+            case StepKind.Market:
+                if (shoppingVisit == null) { if (pending.Kind == StepKind.Market && pending.Material is { } missingMarket) marketFailed.Add(missingMarket.ItemId); phase = Phase.Plan; return; }
                 if (!NextPurchase()) { FinishShoppingVisit(); return; }
                 vendor.Select(shoppingVisit.Route);
                 SetPhase(Phase.Navigate, 110);
@@ -601,6 +629,7 @@ internal sealed class Trainer(
         shoppingVisit = null;
         purchaseBatch.Clear();
         purchaseExpected = 0;
+        market.Reset(); marketLine = 0; marketExtraUsed = 0;
         vendorTravel.Reset();
         flightPath = groundOnly = landingPathAttempted = landingForRoute = false;
     }
@@ -640,6 +669,19 @@ internal sealed class Trainer(
         if (!NextPurchase()) ResetShopping();
     }
 
+    private void PrepareMarketShopping()
+    {
+        if (pending?.Material is not { } item || MarketRoute() is not { } route) return;
+        int have = data.Count(item.ItemId);
+        var targets = pendingMaterialReport?.MarketTargets.Where(t => CanMarket(t.ItemId)).ToList() ?? [];
+        if (!targets.Any(t => t.ItemId == item.ItemId && t.Target >= pending.InventoryTarget))
+            targets = [new(item.ItemId, item.Name, have, Math.Max(0, pending.InventoryTarget-have),
+                pending.InventoryTarget, MaterialSource.Market, IsGatherable(item.ItemId))];
+        shoppingVisit = new(route, targets, route.Teleport?.Cost ?? 0);
+        purchaseBatch.AddRange(targets);
+        NextPurchase();
+    }
+
     // Recheck live stock before every line (including after travel). The queue is
     // scoped to this root recipe and is discarded when paused, skipped or replanned.
     private bool NextPurchase()
@@ -650,7 +692,7 @@ internal sealed class Trainer(
             int missing = Math.Max(0, line.Target - data.Count(line.ItemId));
             if (missing > 0)
             {
-                pending = new(StepKind.Buy, null, new(line.ItemId, line.Name, missing), Math.Min(99, missing),
+                pending = new(shoppingVisit?.Route.Offer.MarketBoard == true ? StepKind.Market : StepKind.Buy, null, new(line.ItemId, line.Name, missing), Math.Min(99, missing),
                     $"Buy {missing} × {line.Name}.", line.Target);
                 return true;
             }
@@ -677,7 +719,9 @@ internal sealed class Trainer(
 
     private void RejectVendor(string why)
     {
-        if (vendor.Route is { } route)
+        if (vendor.IsMarket)
+            foreach (var line in purchaseBatch) marketFailed.Add(line.ItemId);
+        else if (vendor.Route is { } route)
             foreach (var line in purchaseBatch) RejectShopItem(line.ItemId, route);
         StopOwned();
         vendor.ClearRoute();
@@ -852,11 +896,17 @@ internal sealed class Trainer(
         }
         vendor.Interact();
         SetPhase(Phase.OpenShop, 15);
-        Say($"Opening {vendor.CurrentName}'s gil shop.");
+        Say(vendor.IsMarket ? "Opening the Market Board." : $"Opening {vendor.CurrentName}'s gil shop.");
     }
 
     private void OpenShop(DateTime now)
     {
+        if (vendor.IsMarket)
+        {
+            if (market.Ready) { SetPhase(Phase.MarketSearch, 20); return; }
+            if (now >= deadline) RejectVendor("Market Board could not be opened or verified.");
+            return;
+        }
         if (vendor.Ready) { SetPhase(Phase.Buy, 15); return; }
         vendor.SelectKnownShopMenu();
         if (now >= deadline) RejectVendor("Gil shop did not open or could not be verified.");
@@ -913,6 +963,83 @@ internal sealed class Trainer(
         }
         if (now >= deadline) Pause("Purchase was not fully confirmed. Check shop confirmation, inventory and gil before resuming.");
     }
+    private void MarketLineFailed(string why)
+    {
+        if (pending?.Material is { } item) marketFailed.Add(item.ItemId);
+        if (purchaseBatch.Count > 0) purchaseBatch.RemoveAt(0);
+        market.Reset();
+        Say(why);
+        SetPhase(Phase.MarketSearch, 20);
+    }
+
+    private void SearchMarket(DateTime now)
+    {
+        if (!NextPurchase()) { FinishShoppingVisit(); return; }
+        if (!config.AutoMarket || MarketBudget <= 0) { RejectVendor("Market buying disabled or budget exhausted."); return; }
+        if (pending?.Material is not { } item) { RejectVendor("Market target lost."); return; }
+        if (!market.Ready) { if (now >= deadline) RejectVendor("Market Board closed."); return; }
+        if (marketLine != item.ItemId) { marketLine = item.ItemId; marketExtraUsed = 0; }
+        if (market.Search(item.ItemId, now))
+        {
+            Say($"Checking live Market Board listings for {item.Name}.");
+            SetPhase(Phase.WaitMarket, 20);
+            return;
+        }
+        if (now >= deadline) MarketLineFailed($"Could not request listings for {item.Name}.");
+    }
+
+    private void WaitMarket(DateTime now)
+    {
+        if (pending?.Material is not { } item) { RejectVendor("Market target lost."); return; }
+        if (!market.ResultsReady(now))
+        {
+            if (now >= deadline) MarketLineFailed($"No verified live listing response for {item.Name}.");
+            return;
+        }
+        int have = data.Count(item.ItemId);
+        int shortage = Math.Max(0, pending.InventoryTarget - have);
+        if (shortage == 0) { market.Reset(); SetPhase(Phase.MarketSearch, 20); return; }
+        if (!config.AutoMarket || data.EmptySlots == 0)
+        { Pause("Market purchasing disabled or inventory full. Check settings and resume."); return; }
+        var offers = MarketSelection.Choose(market.Offers(now), item.ItemId, shortage,
+            Math.Max(0, config.MarketMaxExtra - marketExtraUsed), MarketBudget, config.MarketMaxUnitPrice);
+        if (offers.Count == 0)
+        {
+            MarketLineFailed($"No affordable Market Board listing combination for {item.Name} (quantity, tax, budget, or stack limit).");
+            return;
+        }
+        var offer = offers[0];
+        // Commit only one exact listing, then require both the server response
+        // and full inventory increase before asking for fresh listings again.
+        before = have;
+        long budget = MarketBudget;
+        // Conservatively reserve a possibly submitted transaction even if its
+        // outcome is uncertain. A resume never reuses that reserved budget.
+        spent += offer.Cost; marketSpent += offer.Cost;
+        if (!market.Purchase(offer, now, shortage, Math.Max(0, config.MarketMaxExtra - marketExtraUsed), budget, config.MarketMaxUnitPrice))
+        {
+            Pause($"Market purchase for {item.Name} could not be safely submitted or verified. Check the board before resuming.");
+            return;
+        }
+        marketExtraUsed += Math.Max(0, offer.Quantity - shortage);
+        purchaseExpected = checked(have + offer.Quantity);
+        Say($"Market Board: requested {offer.Quantity} × {item.Name} for {offer.Cost:N0} gil including tax.");
+        SetPhase(Phase.WaitMarketBuy, 30);
+    }
+
+    private void WaitMarketBuy(DateTime now)
+    {
+        if (pending?.Material is not { } item) { Pause("Market purchase target lost. Check inventory."); return; }
+        if (market.Confirmed && data.Count(item.ItemId) >= purchaseExpected)
+        {
+            Say($"Market purchase confirmed: {item.Name}.");
+            market.Reset();
+            SetPhase(Phase.MarketSearch, 20);
+            return;
+        }
+        if (now >= deadline) Pause($"Market purchase for {item.Name} was not confirmed. Check inventory and gil before resuming; no automatic retry.");
+    }
+
     private void HoldForMaterials(string why, bool externalOnly = false)
     {
         StopOwned();
@@ -960,7 +1087,7 @@ internal sealed class Trainer(
                 waitingVendorAvailable == VendorReachable && MissingIngredients(root)) return;
             phase = Phase.Plan; return;
         }
-        var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count, CanBuy, CanGather, CanCraft);
+        var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count, CanBuy, CanGather, CanCraft, CanMarket);
         if (PlanNext(planner, root).Kind != StepKind.Blocked)
         {
             Say("Required materials or an available source detected. Resuming the recipe.");
@@ -1039,6 +1166,13 @@ internal sealed class Trainer(
                 StopOwned();
                 HoldForMaterials($"Artisan ran out of materials for {recipe.Name}. Rechecking ingredients and retrying once.", true);
             }
+            else if (!busy && !menu.SynthesisActive && root?.Id != recipe.Id && config.AutoMarket)
+            {
+                failedSubcrafts.Add(recipe.Id);
+                StopOwned();
+                Say($"Subcraft {recipe.Name} failed. Checking alternate sources, including the Market Board.");
+                phase = Phase.Plan;
+            }
             else BlockRoot("Artisan did not confirm a successful craft. Check gear, durability, solver and unlocks.");
         }
         else status = $"Artisan crafting {recipe.Name}…";
@@ -1096,6 +1230,6 @@ internal sealed class Trainer(
         bool logReady = player.IsLoaded && client.IsLoggedIn && data.LogReady;
         View = new TrainerView(level, player.IsLoaded && client.IsLoggedIn, logReady, rows.Count,
             rows.Count(r => r.Complete), rows, ipc.ArtisanLoaded, ipc.NavLoaded, ipc.GatherLoaded, ipc.GatherCompatible,
-            Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray(), materialReport, gearCondition, repairEnabled, data.CurrentJob, menu.ReadyForJob(GameData.BlacksmithJob), shoppingVisit?.Route.Offer.NpcName ?? "", purchaseBatch.Count, shoppingVisit?.Targets.Count ?? 0);
+            Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray(), materialReport, gearCondition, repairEnabled, data.CurrentJob, menu.ReadyForJob(GameData.BlacksmithJob), shoppingVisit?.Route.Offer.NpcName ?? "", purchaseBatch.Count, shoppingVisit?.Targets.Count ?? 0, marketSpent);
     }
 }

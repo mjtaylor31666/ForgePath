@@ -3,7 +3,7 @@ using System.Numerics;
 namespace ForgePath;
 
 public sealed record ShopOffer(uint ItemId, uint NpcId, uint ShopId, uint Territory, Vector3? Position,
-    string NpcName, string ShopName, uint Price);
+    string NpcName, string ShopName, uint Price, bool MarketBoard = false);
 public sealed record ShopTeleport(uint AetheryteId, byte SubIndex, uint Territory, uint Cost);
 public sealed record ShopRoute(ShopOffer Offer, ShopTeleport? Teleport, float Distance, bool Lifestream = false);
 

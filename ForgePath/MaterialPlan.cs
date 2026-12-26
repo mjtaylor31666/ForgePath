@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace ForgePath;
 
-public enum MaterialSource { Vendor, Gather, Manual }
+public enum MaterialSource { Vendor, Gather, Market, Manual }
 public sealed record MaterialTarget(uint ItemId, string Name, int Have, int Missing, int Target,
     MaterialSource Source, bool Gatherable);
 public sealed record PlannedCraft(RecipeInfo Recipe, int Quantity);
@@ -24,8 +24,10 @@ public sealed record MaterialReport(RecipeInfo Recipe, IReadOnlyList<MaterialTar
 
     public IReadOnlyList<MaterialTarget> VendorTargets => Targets.Where(t => t.Source == MaterialSource.Vendor).ToArray();
 
+    public IReadOnlyList<MaterialTarget> MarketTargets => Targets.Where(t => t.Source == MaterialSource.Market).ToArray();
+
     public IReadOnlyList<MaterialTarget> GatherTargets => Targets.Where(t => t.Gatherable &&
-        t.Source != MaterialSource.Vendor).ToArray();
+        t.Source is MaterialSource.Gather or MaterialSource.Manual).ToArray();
 
     // GBR AutoGatherList.Config v6: version byte, UTF-8 JSON, gzip, base64.
     // Import creates a disabled list for the player to review/enable.
@@ -55,7 +57,7 @@ public sealed record MaterialReport(RecipeInfo Recipe, IReadOnlyList<MaterialTar
 /// <summary>Inventory-aware expansion of one root craft. Reserves sibling ingredients
 /// before descending and consumes existing stock only once across all subcrafts.</summary>
 public sealed class MaterialPlanner(IReadOnlyList<RecipeInfo> recipes, Func<uint, int> count,
-    Func<uint, bool> canBuy, Func<uint, bool> canGather, Func<uint, bool> gatherable, Func<RecipeInfo, bool> eligible)
+    Func<uint, bool> canBuy, Func<uint, bool> canGather, Func<uint, bool> gatherable, Func<RecipeInfo, bool> eligible, Func<uint, bool>? canMarket = null)
 {
     private readonly ILookup<uint, RecipeInfo> byResult = recipes.ToLookup(x => x.ResultId);
     private int expansions;
@@ -142,7 +144,9 @@ public sealed class MaterialPlanner(IReadOnlyList<RecipeInfo> recipes, Func<uint
                     if (best == null || candidate.ManualUnits < best.ManualUnits) best = candidate;
                     if (best.ManualUnits == state.ManualUnits) break;
                 }
-            if (best != null) state = best;
+            if (best != null && best.ManualUnits == state.ManualUnits) state = best;
+            else if (canMarket?.Invoke(need.ItemId) == true) AddMissing(state, need, shortage, MaterialSource.Market);
+            else if (best != null) state = best;
             else AddMissing(state, need, shortage, MaterialSource.Manual);
         }
         state.Crafts.Add(new(recipe, crafts));

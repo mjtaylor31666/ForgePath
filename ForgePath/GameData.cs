@@ -17,6 +17,8 @@ internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
     public List<RecipeInfo> AllRecipes { get; } = [];
     public HashSet<uint> VendorItems { get; } = [];
     public HashSet<uint> GatherItems { get; } = [];
+    public HashSet<uint> MarketBoardIds { get; } = [];
+    public List<(uint Id, uint Zone, Vector3 Position)> MarketBoards { get; } = [];
     public uint VendorId { get; private set; }
     public uint VendorZone { get; private set; }
     public Vector3? VendorPosition { get; private set; }
@@ -68,6 +70,17 @@ internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
         if (Recipes.Count == 0) throw new InvalidOperationException("No normal Blacksmith notebook recipes were found. Check the game/API version.");
         try { Shops.Load(AllRecipes.SelectMany(r => r.Ingredients).Select(i => i.ItemId).ToHashSet()); }
         catch (Exception ex) { Plugin.Log.Warning($"ForgePath gil-shop index: {ex.Message}. Guild fallback remains available."); }
+        try
+        {
+            MarketBoardIds.Clear(); MarketBoards.Clear();
+            foreach (var row in data.GetExcelSheet<EObjName>(ClientLanguage.English))
+                if (row.Singular.ToString().Equals("Market Board", StringComparison.OrdinalIgnoreCase))
+                    MarketBoardIds.Add(row.RowId);
+            foreach (var loc in data.GetExcelSheet<Lumina.Excel.Sheets.Level>())
+                if (MarketBoardIds.Contains(loc.Object.RowId) && loc.Territory.RowId != 0)
+                    MarketBoards.Add((loc.Object.RowId, loc.Territory.RowId, new Vector3(loc.X, loc.Y, loc.Z)));
+        }
+        catch (Exception ex) { Plugin.Log.Warning($"ForgePath market board index: {ex.Message}. Nearby live boards remain available."); }
         Recipes.Sort((a,b) => a.Level == b.Level ? a.Id.CompareTo(b.Id) : a.Level.CompareTo(b.Level));
 
         foreach (var item in data.GetExcelSheet<Item>(ClientLanguage.English))
@@ -92,6 +105,9 @@ internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
         // Limsa Lominsa Upper Decks; if a Level entry is absent, capture the visible NPC once.
         if (VendorZone == 0) VendorZone = 128;
     }
+
+    public bool Marketable(uint id) => data.GetExcelSheet<Item>().TryGetRow(id, out var item) &&
+        !item.IsUntradable && item.ItemSearchCategory.RowId != 0;
 
     public IReadOnlyList<ShopTeleport> ShopTeleports()
     {

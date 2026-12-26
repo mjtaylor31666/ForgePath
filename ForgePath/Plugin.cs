@@ -19,10 +19,12 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static ICondition Condition { get; private set; } = null!;
     [PluginService] internal static ITargetManager Targets { get; private set; } = null!;
     [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
+    [PluginService] internal static IMarketBoard MarketEvents { get; private set; } = null!;
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
 
     private readonly WindowSystem windows = new("ForgePath");
     private readonly Trainer trainer;
+    private readonly MarketBoard market;
     private readonly MainWindow main;
     private readonly ConcurrentQueue<Action<Trainer>> actions = new();
     private bool initialized;
@@ -44,8 +46,10 @@ public sealed class Plugin : IDalamudPlugin
             Save();
         }
         var game = new GameData(Data, Player);
+        var vendor = new Vendor(game, Config, Client, Objects, Targets, GameGui);
+        market = new MarketBoard(MarketEvents, vendor);
         trainer = new Trainer(game, new Integrations(PluginInterface),
-            new Vendor(game, Config, Client, Objects, Targets, GameGui), new CraftingMenu(GameGui),
+            vendor, market, new CraftingMenu(GameGui),
             Config, Player, Client, Objects, Condition, Commands, Log);
         main = new MainWindow(this);
         windows.AddWindow(main);
@@ -112,6 +116,7 @@ public sealed class Plugin : IDalamudPlugin
             try { trainer.Stop("ForgePath unloaded."); }
             catch (Exception ex) { Log.Warning($"ForgePath shutdown: {ex.Message}"); }
         }
+        market.Dispose();
         PluginInterface.UiBuilder.Draw -= windows.Draw;
         PluginInterface.UiBuilder.OpenMainUi -= Open;
         PluginInterface.UiBuilder.OpenConfigUi -= Open;

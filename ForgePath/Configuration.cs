@@ -9,6 +9,10 @@ public sealed class Configuration : IPluginConfiguration
     public int Version { get; set; } = 1;
     public int BlacksmithGearset { get; set; } = 0;
     public bool AutoBuy { get; set; } = true;
+    public bool AutoMarket { get; set; } = true;
+    public int MarketBudget { get; set; } = 10000;
+    public int MarketMaxUnitPrice { get; set; } = 2000;
+    public int MarketMaxExtra { get; set; } = 5;
     public bool BatchPurchases { get; set; } = true;
     public bool MountForShops { get; set; } = true;
     public bool FlyForShops { get; set; } = true;

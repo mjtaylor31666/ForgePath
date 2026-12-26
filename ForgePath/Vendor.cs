@@ -26,13 +26,44 @@ internal unsafe sealed class Vendor(
         (Route == null ? (config.HasVendorPosition ? config.VendorPosition : data.VendorPosition) : null);
     private bool clickedMenu;
 
-    public IGameObject? Find() => Route is { } route ? FindNpc(route.Offer.NpcId) : objects.FirstOrDefault(IsSupplier);
+    public bool IsMarket => Route?.Offer.MarketBoard == true;
+    public IGameObject? Find() => Route is { } route
+        ? IsMarket ? objects.Where(o => IsBoard(o) && (route.Offer.NpcId == 0 || o.BaseId == route.Offer.NpcId))
+            .OrderBy(o => Vector3.Distance(o.Position, route.Offer.Position ?? objects.LocalPlayer?.Position ?? o.Position)).FirstOrDefault()
+            : FindNpc(route.Offer.NpcId) : objects.FirstOrDefault(IsSupplier);
+    private bool IsBoard(IGameObject obj) => obj.ObjectKind == ObjectKind.EventObj && obj.IsTargetable &&
+        (data.MarketBoardIds.Contains(obj.BaseId) || obj.Name.TextValue.Equals("Market Board", StringComparison.OrdinalIgnoreCase));
     private IGameObject? FindNpc(uint id) => objects.FirstOrDefault(o => o.ObjectKind == ObjectKind.EventNpc && o.IsTargetable && o.BaseId == id);
     private bool IsSupplier(IGameObject obj) => obj.ObjectKind == ObjectKind.EventNpc && obj.IsTargetable
          && (data.VendorId != 0 ? obj.BaseId == data.VendorId : obj.Name.TextValue.Equals(Name, StringComparison.OrdinalIgnoreCase));
     private bool IsExpected(IGameObject obj) => Route != null
-        ? obj.ObjectKind == ObjectKind.EventNpc && obj.BaseId == Route.Offer.NpcId && obj.IsTargetable
+        ? (IsMarket ? IsBoard(obj) : obj.ObjectKind == ObjectKind.EventNpc && obj.IsTargetable) && (Route.Offer.NpcId == 0 && IsMarket || obj.BaseId == Route.Offer.NpcId)
         : IsSupplier(obj);
+
+    public ShopRoute? FindMarketRoute(IReadOnlyList<ShopTeleport> teleports, long budget)
+    {
+        if (budget <= 0 || objects.LocalPlayer is not { } local) return null;
+        uint zone = client.TerritoryType;
+        var locations = data.MarketBoards.Concat(objects.Where(IsBoard)
+            .Select(o => (Id: o.BaseId, Zone: zone, Position: o.Position)));
+        var route = locations.Select(spot =>
+        {
+            var tp = spot.Zone == zone ? null : teleports.Where(t => t.Territory == spot.Zone &&
+                t.Cost <= config.MaxShopTeleportFee && t.Cost < budget).OrderBy(t => t.Cost).FirstOrDefault();
+            return spot.Zone == zone || tp != null
+                ? new ShopRoute(new(0, spot.Id, 0, spot.Zone, spot.Position, "Market Board", "", 1, true), tp,
+                    spot.Zone == zone ? Vector3.Distance(local.Position, spot.Position) : float.MaxValue)
+                : null;
+        }).OfType<ShopRoute>().OrderBy(r => r.Teleport != null).ThenBy(r => r.Teleport?.Cost ?? 0)
+            .ThenBy(r => r.Distance).FirstOrDefault();
+        if (route != null) return route;
+        // Limsa Lower Decks has market boards close to its main aetheryte.
+        // If Level data omitted them, travel there and discover the real live
+        // board rather than guessing coordinates or an event-object ID.
+        var limsa = teleports.Where(t => t.Territory == 129 && zone != 129 &&
+            t.Cost <= config.MaxShopTeleportFee && t.Cost < budget).OrderBy(t => t.Cost).FirstOrDefault();
+        return limsa == null ? null : new(new(0, 0, 0, 129, null, "Market Board", "", 1, true), limsa, float.MaxValue);
+    }
 
     public ShopRoute? FindRoute(uint itemId, HashSet<(uint Item, uint Npc, uint Shop, uint Zone)> rejected,
         IReadOnlyList<ShopTeleport> teleports, bool lifestream, long budget)
@@ -105,6 +136,8 @@ internal unsafe sealed class Vendor(
         var addon = gui.GetAddonByName<AtkUnitBase>(name);
         return addon != null && addon->IsVisible;
     }
+    public bool MarketReady => IsMarket && OwnedTarget && MenuVisible("ItemSearch") &&
+        gui.GetAddonByName<AtkUnitBase>("ItemSearch")->IsReady;
     private bool OwnedTarget => OpenedByUs && targets.Target is { } target &&
         IsExpected(target) && target.BaseId == openedTarget && InRange;
     public void SelectKnownShopMenu()
@@ -135,7 +168,7 @@ internal unsafe sealed class Vendor(
 
     public void Interact()
     {
-        if (ShopVisible || MenuVisible("SelectString") || MenuVisible("SelectIconString")) throw new InvalidOperationException("Close the already-open shop or dialogue before ForgePath buys.");
+        if (ShopVisible || MenuVisible("ItemSearch") || MenuVisible("ItemSearchResult") || MenuVisible("SelectString") || MenuVisible("SelectIconString")) throw new InvalidOperationException("Close the already-open shop or dialogue before ForgePath buys.");
         var npc = Find();
         if (npc == null || !InRange) throw new InvalidOperationException("Selected vendor is not within interaction range.");
         var targetSystem = TargetSystem.Instance();
@@ -150,7 +183,7 @@ internal unsafe sealed class Vendor(
 
     private ShopEventHandler* Handler()
     {
-        if (!OwnedTarget || !ShopVisible) return null;
+        if (IsMarket || !OwnedTarget || !ShopVisible) return null;
         var proxy = ShopEventHandler.AgentProxy.Instance();
         if (proxy == null || proxy->Handler == null) return null;
         var handler = proxy->Handler;
@@ -199,7 +232,15 @@ internal unsafe sealed class Vendor(
     {
         if (OwnedTarget)
         {
-            if (ShopVisible) ShopAddon->Close(true);
+            if (IsMarket)
+            {
+                foreach (var name in new[] { "ItemSearchResult", "ItemSearch" })
+                {
+                    var window = gui.GetAddonByName<AtkUnitBase>(name);
+                    if (window != null && window->IsVisible && window->IsReady) window->Close(true);
+                }
+            }
+            else if (ShopVisible) ShopAddon->Close(true);
             // Close only a dialogue opened by this vendor interaction, never a pre-existing one.
             foreach (var name in new[] { "SelectString", "SelectIconString" })
             {

@@ -2,7 +2,7 @@ namespace ForgePath;
 
 public sealed record Need(uint ItemId, string Name, int Amount);
 public sealed record RecipeInfo(uint Id, string Name, int Level, uint ResultId, int Yield, IReadOnlyList<Need> Ingredients, uint Job = 9);
-public enum StepKind { Craft, Buy, Gather, Blocked }
+public enum StepKind { Craft, Buy, Gather, Market, Blocked }
 public sealed record WorkStep(StepKind Kind, RecipeInfo? Recipe, Need? Material, int Quantity, string Message, int InventoryTarget = 0)
 {
     public static WorkStep Block(string why) => new(StepKind.Blocked, null, null, 0, why);
@@ -17,19 +17,23 @@ public sealed class Planner
     private readonly Func<uint, bool> canBuy;
     private readonly Func<uint, bool> canGather;
     private readonly Func<RecipeInfo, bool> eligible;
+    private readonly Func<uint, bool> canMarket;
     private int expansions;
 
     public Planner(IReadOnlyList<RecipeInfo> recipes, Func<uint, int> count, Func<uint, bool> canBuy,
-        Func<uint, bool> canGather, Func<RecipeInfo, bool> eligible)
+        Func<uint, bool> canGather, Func<RecipeInfo, bool> eligible, Func<uint, bool>? canMarket = null)
     {
         this.byResult = recipes.ToLookup(x => x.ResultId); this.count = count; this.canBuy = canBuy;
-        this.canGather = canGather; this.eligible = eligible;
+        this.canGather = canGather; this.eligible = eligible; this.canMarket = canMarket ?? (_ => false);
     }
 
     public WorkStep Next(RecipeInfo root)
     {
         expansions = 0;
-        return PlanCraft(root, new HashSet<uint>(), new Dictionary<uint, int>(), 0, false);
+        var normal = PlanCraft(root, new HashSet<uint>(), new Dictionary<uint, int>(), 0, false);
+        if (normal.Kind != StepKind.Blocked) return normal;
+        expansions = 0;
+        return PlanCraft(root, new HashSet<uint>(), new Dictionary<uint, int>(), 0, false, true);
     }
 
     // Only when the complete route is blocked: make progress on independently
@@ -42,7 +46,7 @@ public sealed class Planner
             PlanCraft(root, new HashSet<uint>(), new Dictionary<uint, int>(), 0, true);
     }
 
-    private WorkStep PlanCraft(RecipeInfo recipe, HashSet<uint> chain, Dictionary<uint, int> reserved, int depth, bool recoverPartial)
+    private WorkStep PlanCraft(RecipeInfo recipe, HashSet<uint> chain, Dictionary<uint, int> reserved, int depth, bool recoverPartial, bool marketFallback = false)
     {
         if (++expansions > 512 || depth > 24 || !chain.Add(recipe.Id))
             return WorkStep.Block($"Circular or excessive subcraft chain at {recipe.Name}.");
@@ -63,7 +67,7 @@ public sealed class Planner
             WorkStep? recoveryAction = null;
             void Consider(WorkStep action)
             {
-                nextAction ??= action;
+                if (nextAction == null || (nextAction.Kind == StepKind.Market && action.Kind != StepKind.Market)) nextAction = action;
                 if (action.Kind is StepKind.Gather or StepKind.Craft)
                     recoveryAction ??= action;
             }
@@ -97,8 +101,13 @@ public sealed class Planner
                     // Don't reserve material that is the output of this subcraft.
                     var subReserved = new Dictionary<uint, int>(available);
                     subReserved[need.ItemId] = reserved.GetValueOrDefault(need.ItemId);
-                    var next = PlanCraft(sub, chain, subReserved, depth + 1, false);
-                    if (next.Kind != StepKind.Blocked) { childAction = next; break; }
+                    var next = PlanCraft(sub, chain, subReserved, depth + 1, false, marketFallback);
+                    if (next.Kind != StepKind.Blocked)
+                    {
+                        if (childAction == null || childAction.Kind == StepKind.Market) childAction = next;
+                        if (next.Kind != StepKind.Market) break;
+                        continue;
+                    }
                     childErrors.Add(next.Message);
                 }
                 if (childAction != null)
@@ -124,6 +133,11 @@ public sealed class Planner
                     }
                 }
                 if (childAction != null || canBuy(need.ItemId)) continue;
+                if (marketFallback && !recoverPartial && canMarket(need.ItemId))
+                {
+                    Consider(new(StepKind.Market, null, need, shortage, $"Check market board for {shortage} × {need.Name}.", target));
+                    continue;
+                }
                 // A partial child is not a complete source: retain the blocker.
                 blocked.Add($"{need.Name}: need {need.Amount}, have {stock}; no enabled vendor, gathering, or eligible subcraft source.");
                 blocked.AddRange(childErrors);

@@ -117,9 +117,10 @@ internal sealed class MainWindow : Window
         if (!v.BlacksmithNotebookReady && !v.Running) ImGui.TextDisabled("Start Trainer will switch to Blacksmith and open its notebook.");
         ImGui.Spacing();
         var budget = plugin.Config.GilBudget;
-        ImGui.Text($"Shop & travel budget • {v.Spent:N0} / {budget:N0} gil");
+        ImGui.Text($"Materials & travel budget • {v.Spent:N0} / {budget:N0} gil");
         ImGui.ProgressBar(budget > 0 ? Math.Clamp((float)v.Spent / budget, 0, 1) : 0, new Vector2(-1, 0),
             budget > 0 ? $"{Math.Max(0, budget - v.Spent):N0} gil remaining" : "Purchases disabled (zero budget)");
+        if (plugin.Config.AutoMarket) ImGui.TextDisabled($"Market Board: {v.MarketSpent:N0} / {plugin.Config.MarketBudget:N0} gil (included above)");
         if (v.GearCondition >= 0)
         {
             ImGui.TextColored(v.GearCondition < plugin.Config.RepairThreshold ? warn : good,
@@ -386,7 +387,7 @@ internal sealed class MainWindow : Window
         changed |= Check("Buy all missing materials per recipe in grouped shop visits", c.BatchPurchases, x => c.BatchPurchases = x);
         int budget = c.GilBudget, price = c.MaxUnitPrice;
         ImGui.SetNextItemWidth(125);
-        if (ImGui.InputInt("Session shop & teleport budget (gil)", ref budget))
+        if (ImGui.InputInt("Overall materials & travel budget (gil)", ref budget))
         { c.GilBudget = Math.Clamp(budget, 0, 100_000_000); changed = true; }
         ImGui.SetNextItemWidth(125);
         if (ImGui.InputInt("Max gil per item", ref price))
@@ -406,6 +407,23 @@ internal sealed class MainWindow : Window
         if (ImGui.InputInt("Minimum auto-mount distance (yalms)", ref mountDistance))
         { c.ShopMountDistance = Math.Clamp(mountDistance, 5, 200); changed = true; }
         ImGui.TextWrapped("Grouped shopping favors vendors carrying the most needed ingredients. Each purchase is verified; shop teleports count toward the session budget.");
+        ImGui.Separator();
+        ImGui.TextColored(accent, "MARKET BOARD FALLBACK");
+        changed |= Check("Buy from the Market Board only when other sources fail", c.AutoMarket, x => c.AutoMarket = x);
+        if (c.AutoMarket)
+        {
+            int mb = c.MarketBudget, mp = c.MarketMaxUnitPrice, extra = c.MarketMaxExtra;
+            ImGui.SetNextItemWidth(125);
+            if (ImGui.InputInt("Market Board budget (gil)", ref mb))
+            { c.MarketBudget = Math.Clamp(mb, 0, 100_000_000); changed = true; }
+            ImGui.SetNextItemWidth(125);
+            if (ImGui.InputInt("Market max gil per unit (including tax)", ref mp))
+            { c.MarketMaxUnitPrice = Math.Clamp(mp, 0, 1_000_000); changed = true; }
+            ImGui.SetNextItemWidth(125);
+            if (ImGui.InputInt("Maximum extra units per material", ref extra))
+            { c.MarketMaxExtra = Math.Clamp(extra, 0, 99); changed = true; }
+            ImGui.TextWrapped("Uses live listings on your current world. Full stacks only; both budgets apply. Stops on uncertain transactions.");
+        }
         changed |= Check("Gather missing raw materials with GatherBuddy Reborn", c.AutoGather, x => c.AutoGather = x);
         changed |= Check("Batch missing gatherable materials into one list", c.BatchGathering, x => c.BatchGathering = x);
         changed |= Check("Automatically craft missing materials with other crafting jobs", c.AllowOtherCrafts, x => c.AllowOtherCrafts = x);

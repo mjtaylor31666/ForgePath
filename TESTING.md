@@ -80,3 +80,15 @@
   rather than an interaction or mount/dismount loop.
 - Pause or stop during travel and check existing owned-path cleanup; a paused
   character may remain mounted until the next safe approach.
+
+
+## v0.3.3 live Market Board checks
+- Select a recipe with a tradeable material that has no enabled NPC, gathering,
+  or achievable crafting route. Confirm it appears as Market in Materials and
+  reaches a real board. Check the exact current-world item and listing.
+- Test a cheaper combination of full stacks versus a large inexpensive stack.
+  Verify tax and both limits; reject over-budget or excessive surplus.
+- Check that confirmed server purchase and inventory count are required before
+  next listing, and no additional purchase is sent on timeout.
+- Check disabled Market Board, free-trial and untradeable items, no listings,
+  a closed board, and regular NPC/gather/subcraft precedence.

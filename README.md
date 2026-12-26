@@ -3,7 +3,7 @@
 
 ForgePath is a development-stage, independently created Dalamud plugin. It reads your character's normal Blacksmith crafting notebook and plans first-time syntheses using your actual job level, recipe unlocks, crafting-log completion and inventory. It coordinates existing third-party plugins rather than implementing crafting or gathering rotations itself.
 
-**Status:** Development release, v0.3.2.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required.
+**Status:** Development release, v0.3.3.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required.
 
 ## In-game interface
 
@@ -47,14 +47,14 @@ ForgePath first uses GBR's documented Automation IPC v1, including AutoGather.St
 ### Automatic missing-material recovery (v0.2.1)
 - Keep the original recipe active while gathering raw ingredients, synthesizing required intermediates (including other eligible crafting jobs), and switching back to the original crafter. No manual Artisan list import is required for supported materials.
 - After GBR stops early, retry unfinished targets once, individually where possible, then replan using alternate sources. If Artisan stops with missing materials, replan and retry the craft once rather than blindly repeating it.
-- If a gil shop is unreachable, try other vendors or enabled material sources; vendor-only items remain visible until acquisition is possible. No Market Board purchases.
+- If a gil shop is unreachable, try other vendors or enabled material sources; vendor-only items remain visible until acquisition is possible. Market Board fallback was added in v0.3.3.
 - Manual material waiting detects changes to nested ingredients, intermediate outputs, current territory/job and source availability. Clear session skips to retry failed sources after fixing setup.
 
 ### v0.3.0 startup and expanded gil shopping
 - Starting from Botanist, Miner, or another crafter first switches to a saved Blacksmith gearset and explicitly opens the Blacksmith notebook, rather than trusting a previously opened tab. Confirmed recipe unlocks are retained per character while changing jobs; actual synthesis still checks the live recipe.
 - XP fallback considers affordable recipes throughout the selected level range and keeps missing materials in the recovery queue. The Trainer displays the equipped job and unlocked unfinished count; Activity explains recipe-filter, unlock and XP cap stops.
 - Standard NPC gil shops are indexed from the game's sheets, including supported direct and named-dialogue shops. The trainer tries up to eight failed offers for an item before gathering/crafting alternatives. Actual live purchases always check the NPC, shop handler, price and budget.
-- Automatic attuned-zone shop teleport is on by default, capped at 1,000 gil per trip and the remaining session gil budget. Disable it in Settings if desired. No world travel, scripted shop guessing, special currency exchanges or Market Board purchases.
+- Automatic attuned-zone shop teleport is on by default, capped at 1,000 gil per trip and the remaining session gil budget. Disable it in Settings if desired. No world travel, scripted shop guessing or special currency exchanges.
 
 ## Setup
 
@@ -70,10 +70,10 @@ ForgePath first uses GBR's documented Automation IPC v1, including AutoGather.St
 
 1. Find an uncompleted, unlocked Blacksmith recipe within the selected range. Smart queue prefers immediately craftable, then vendor-supplied, then gatherable work within five levels of the highest eligible recipe.
 2. Read ingredient quantities and count available NQ/HQ inventory. Do not count items equipped or in the Armoury Chest.
-3. Look up normal NPC GilShop inventory from game sheets and choose a reachable shop within budget. Use the in-game teleport list for attuned zones and vnavmesh for the local route. Verify the target NPC, gil-shop handler, live item ID/price, and shortage before buying. Never buy from the Market Board.
+3. Look up normal NPC GilShop inventory from game sheets and choose a reachable shop within budget. Use the in-game teleport list for attuned zones and vnavmesh for the local route. Verify the target NPC, gil-shop handler, live item ID/price, and shortage before buying.
 4. If the item isn't available from a reachable gil shop, ask GBR to gather missing materials in a batch to the necessary inventory totals when supported.
 5. If the material is itself craftable, recursively plan a subcraft. Other crafting jobs are enabled by default and ForgePath detects saved job-matching gearsets automatically; optional overrides remain available. It checks actual levels and recipe unlocks. Existing configurations are upgraded to this default once; disable cross-job crafting in Settings if desired.
-6. Re-plan after each purchase, gathering task, or synthesis. Before every new Artisan request, automatically open the intended recipe in the in-game crafting log and wait for the menu to become ready. The menu closes before gathering, shopping, or gearset changes. Confirm first-time recipe completion against the live crafting-log mark; monitor inventory for intermediate and repeat crafts.
+6. If no supported gil shop, gathering route, or subcraft can supply an item, use the optional Market Board fallback within the configured gil and quantity limits. Re-plan after each purchase, gathering task, or synthesis. Before every new Artisan request, automatically open the intended recipe in the in-game crafting log and wait for the menu to become ready. The menu closes before gathering, shopping, or gearset changes. Confirm first-time recipe completion against the live crafting-log mark; monitor inventory for intermediate and repeat crafts.
 7. Skip or pause on unsatisfied prerequisites, insufficient gear, missing unsupported materials, incompatible dependencies, timeouts, combat/duty/cutscene, or inventory issues. A blocked recipe includes its reason.
 8. Stop at level 100 unless **Finish crafting log after reaching level 100** is enabled.
 
@@ -82,7 +82,7 @@ First-time crafting by itself does **not guarantee** leveling to 100. When no un
 ## Scope and limitations
 
 - Tracks the **normal leveling notebook** (1–100), not every special/master/expert/housing recipe in the game. Some special recipes do not have a regular notebook completion marker.
-- The gil-shop index uses game-sheet item, NPC, event and location data and confirms the actual shop and price at purchase time. Some script-only or seasonal shops, private/locked areas, multi-step dialogues, special currency/exchange shops (including gil-priced exchange interfaces), and vendors without known positions may be unsupported. Items requiring exchanges, Market Board purchases, combat drops, ventures, or specialist/fishing setup may require manual acquisition. GBR is used for supported mining/botany items, including crystals if present in the gathering sheet.
+- The gil-shop index uses game-sheet item, NPC, event and location data and confirms the actual shop and price at purchase time. Some script-only or seasonal shops, private/locked areas, multi-step dialogues, special currency/exchange shops (including gil-priced exchange interfaces), and vendors without known positions may be unsupported. Items requiring exchanges, combat drops, ventures, or specialist/fishing setup may require manual acquisition when the Market Board fallback is unavailable, disabled, or over budget. GBR is used for supported mining/botany items, including crystals if present in the gathering sheet.
 - vnavmesh cannot traverse zone-loading screens by itself. The trainer can teleport to attuned normal aetherytes in the selected territory and reserves the fare against the session budget. Optional Lifestream serves Limsa aethernet travel; its charges are separate. Unattuned zones or complex routes are skipped.
 - Gearset setup, gathering unlocks, quest progression, recipe books, crafting stats, food and Artisan solver choices need player setup; repair is delegated to Artisan when enabled.
 - A purchase reserves budget when the request is sent. No generic confirmation dialogs are automatically accepted; check manually if required. Pause/stop operations are best-effort: an already-submitted purchase or synthesis may still complete.
@@ -183,3 +183,23 @@ See [TESTING.md](TESTING.md) for the planned verification sequence.
 - Both options default to enabled. Settings → Materials exposes independent
   mount and flight toggles and the minimum auto-mount distance. This only
   changes ForgePath's own shop trips; GatherBuddy manages its own movement.
+
+
+### v0.3.3 Market Board fallback
+
+- After normal NPC shop, gathering and eligible subcraft sources have been
+  exhausted, use the current world's live Market Board. Previously failed
+  intermediate recipes can be sourced elsewhere.
+- Travel to a reachable board using existing shop travel and mounting logic.
+  Group market targets for the active recipe and keep the board open while
+  rechecking live listings after each confirmed purchase.
+- Select the cheapest affordable combination of full listings within the
+  remaining quantity and configured surplus. Validate the exact live listing,
+  item, quantity, tax, unit price, and both available gil budgets. Reserve at least the ordinary 5% buyer fee.
+- Default market cap: 10,000 gil per session, 2,000 gil per unit including tax,
+  and at most 5 extra units. Market spending is included in the existing
+  overall materials/travel budget. Configure or disable in Settings → Materials.
+- No cross-world travel or speculative purchase retries. A failed search,
+  untradeable item or unaffordable listing returns to the manual-material
+  workflow. An uncertain purchase pauses for inspection.
+- Live board search, listing and transaction behavior require in-game validation.

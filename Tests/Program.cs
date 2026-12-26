@@ -229,4 +229,31 @@ Check(travel.Arrive(t.AddSeconds(24), false, false, false) == VendorTravelAction
 travel.BeginArrival(t.AddSeconds(30));
 Check(travel.Arrive(t.AddSeconds(55), true, true, false) == VendorTravelAction.TimedOut,
     "Unsuccessful landing pauses instead of looping or opening the shop airborne");
+var marketOnly = new Planner([blade], _ => 0, _ => false, _ => false, _ => true, _ => true);
+Check(marketOnly.Next(blade).Kind == StepKind.Market, "Market Board is a last-resort material source");
+var marketVendor = new Planner([blade], _ => 0, id => id == 11, _ => false, _ => true, _ => true);
+Check(marketVendor.Next(blade).Kind == StepKind.Buy, "Complete NPC vendor work before market purchases");
+var marketGather = new Planner([blade], _ => 0, _ => false, id => id == 11, _ => true, _ => true);
+Check(marketGather.Next(blade).Kind == StepKind.Gather, "Gather reachable material before market fallback");
+var marketCraft = new Planner([blade,ingot], id => id == 12 ? 6 : 0, _ => false, _ => false, _ => true, _ => true);
+Check(marketCraft.Next(blade).Kind == StepKind.Craft && marketCraft.Next(blade).Recipe?.Id == 2,
+    "Craft obtainable intermediate before using market board for another ingredient");
+var untradeable = new Planner([blade], _ => 0, _ => false, _ => false, _ => true, id => id == 10);
+Check(untradeable.Next(blade).Kind == StepKind.Blocked, "Do not spend on a known impossible recipe");
+var marketReport = new MaterialPlanner([blade], _ => 0, _ => false, _ => false, _ => false, _ => true, _ => true).Build(blade);
+Check(marketReport.MarketTargets.Count == 2 && marketReport.VendorTargets.Count == 0,
+    "Market Board fallback materials are listed separately in the shopping report");
+MarketOffer M(ulong listing, int qty, uint price, uint tax = 0, uint id = 10) => new(listing,id,qty,price,tax);
+var listings = new[] { M(1,2,50,5), M(2,3,40,6), M(3,99,1,5), M(4,5,60,15), M(5,5,1,1,11) };
+var cart = MarketSelection.Choose(listings,10,5,0,500,100);
+Check(cart.Count == 2 && cart.Sum(x=>x.Quantity) == 5 && cart.Sum(x=>x.Cost) == 231,
+    "Choose cheapest exact complete-stack combination with tax; exclude wrong item and oversized stack");
+Check(MarketSelection.Choose(listings,10,5,0,230,100).Count == 0, "Reject incomplete or over-budget market cart including tax");
+Check(MarketSelection.Choose([M(100,5,100,25)],10,5,0,1000,100).Count == 0,
+    "Tax-inclusive unit price cap is respected");
+Check(MarketSelection.Choose([M(10,6,10,3)],10,5,0,100,100).Count == 0 &&
+    MarketSelection.Choose([M(10,6,10,3)],10,5,1,100,100).Count == 1,
+    "Maximum market stack overage is configurable");
+Check(MarketSelection.Choose([M(10,2,10,1), M(10,2,10,1)],10,4,0,100,100).Count == 0,
+    "A single listing cannot be counted twice");
 Console.WriteLine($"{checks} planner, crafting-handoff and material-export checks passed.");

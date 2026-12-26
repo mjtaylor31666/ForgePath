@@ -7,6 +7,9 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../ForgePath/RecipeBands.cs" Link="RecipeBands.cs" />
+    <Compile Include="../ForgePath/PriceComparison.cs" Link="PriceComparison.cs" />
+    <Compile Include="../ForgePath/UniversalisQuotes.cs" Link="UniversalisQuotes.cs" />
     <Compile Include="../ForgePath/Planning.cs" Link="Planning.cs" />
     <Compile Include="../ForgePath/MenuHandoff.cs" Link="MenuHandoff.cs" />
     <Compile Include="../ForgePath/MaterialPlan.cs" Link="MaterialPlan.cs" />

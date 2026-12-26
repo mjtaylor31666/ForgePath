@@ -8,13 +8,14 @@ public sealed record MaterialTarget(uint ItemId, string Name, int Have, int Miss
     MaterialSource Source, bool Gatherable);
 public sealed record PlannedCraft(RecipeInfo Recipe, int Quantity);
 public sealed record MaterialReport(RecipeInfo Recipe, IReadOnlyList<MaterialTarget> Targets,
-    IReadOnlyList<PlannedCraft> Crafts)
+    IReadOnlyList<PlannedCraft> Crafts, SectionPlan? Section = null)
 {
+    public string Label => Section is { } section ? $"Blacksmith Lv. {section.Band} section" : Recipe.Name;
     // Artisan's clipboard format describes recipes, not raw ore/logs. Including
     // exactly the required subcrafts lets Artisan calculate its ingredient list.
     public string ArtisanClipboard() => JsonSerializer.Serialize(new
     {
-        Name = $"ForgePath - {Recipe.Name}", Recipes = Crafts.Select(x => new
+        Name = $"ForgePath - {Label}", Recipes = Crafts.Select(x => new
         {
             ID = x.Recipe.Id, x.Quantity, ListItemOptions = new { NQOnly = false, Skipping = false }
         }),
@@ -38,7 +39,7 @@ public sealed record MaterialReport(RecipeInfo Recipe, IReadOnlyList<MaterialTar
         {
             ItemIds = targets.Select(x => x.ItemId), Quantities = targets.ToDictionary(x => x.ItemId, x => x.Target),
             PrefferedLocations = new Dictionary<uint, uint>(), EnabledItems = targets.ToDictionary(x => x.ItemId, _ => true),
-            Name = $"ForgePath - {Recipe.Name}", Description = "ForgePath material targets (total bag quantities)",
+            Name = $"ForgePath - {Label}", Description = "ForgePath material targets (total bag quantities)",
             FolderPath = "", Order = 0, Enabled = false, Fallback = false, RemoveCompletedItems = false
         });
         using var output = new MemoryStream();
@@ -75,6 +76,42 @@ public sealed class MaterialPlanner(IReadOnlyList<RecipeInfo> recipes, Func<uint
     {
         expansions = 0;
         var state = Expand(root, 1, new(), [], 0);
+        return Report(root, state);
+    }
+
+    /// <summary>One shared inventory simulation for all unfinished roots in a
+    /// five-level notebook band. Discard a root that introduces a manual
+    /// dependency; never order gil materials for it or consume its stock.</summary>
+    public MaterialReport? BuildSection(RecipeBand band, IEnumerable<RecipeInfo> candidates)
+    {
+        var ordered = RecipeBands.Order(candidates.Where(r => band.Contains(r.Level) && eligible(r)));
+        if (ordered.Count == 0) return null;
+        var state = new State();
+        var included = new List<RecipeInfo>();
+        var deferred = new List<RecipeInfo>();
+        foreach (var root in ordered)
+        {
+            if (state.Crafts.Any(c => c.Recipe.Id == root.Id))
+            { included.Add(root); continue; }
+            expansions = 0;
+            var trial = Expand(root, 1, state.Copy(), [], 0);
+            if (trial.ManualUnits > state.ManualUnits)
+            { deferred.Add(root); continue; }
+            // A root's output can satisfy subsequent recipes in this same
+            // section. Use the same bag stock and all subcraft leftovers.
+            int stock = trial.Stock.TryGetValue(root.ResultId, out int remaining) ? remaining : Math.Max(0, count(root.ResultId));
+            trial.Stock[root.ResultId] = checked(stock + Math.Max(1, root.Yield));
+            state = trial;
+            included.Add(root);
+        }
+        // An initially blocked root might have been produced as a dependency of a later root.
+        foreach (var root in deferred.Where(r => state.Crafts.Any(c => c.Recipe.Id == r.Id)).ToArray())
+        { deferred.Remove(root); included.Add(root); }
+        return Report(included.FirstOrDefault() ?? ordered[0], state, new(band, included, deferred));
+    }
+
+    private MaterialReport Report(RecipeInfo root, State state, SectionPlan? section = null)
+    {
         var targets = state.Missing.Values.Select(x =>
         {
             int have = Math.Max(0, count(x.Need.ItemId));
@@ -99,7 +136,7 @@ public sealed class MaterialPlanner(IReadOnlyList<RecipeInfo> recipes, Func<uint
             ordered.Add(craft);
         }
         foreach (var craft in grouped) Visit(craft);
-        return new(root, targets, ordered);
+        return new(root, targets, ordered, section);
     }
 
     private int Take(State state, uint id, int amount)
@@ -153,3 +190,4 @@ public sealed class MaterialPlanner(IReadOnlyList<RecipeInfo> recipes, Func<uint
         return state;
     }
 }
+

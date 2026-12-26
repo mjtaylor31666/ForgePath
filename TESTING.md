@@ -110,3 +110,9 @@
 - Repeat with purchase confirmation disabled in the client. Observe the outgoing request without a second click. Change an item or price, close the board, display an unrelated dialog, and check another purchase is never sent.
 - Test over-budget/over-stack listings and insufficient gil; Activity should explain the limit or row mismatch. A preselection failure must not reserve the cost.
 - Test the normal English confirmation and a second warning/disabled button; only the verified ordinary purchase confirmation is automated. Check the remaining budget and next craft after a successful purchase.
+
+## v0.3.7 section procurement and price comparisons
+- Select an unfinished range e.g. Lv. 21–25 [15/24]. Verify only the eligible unfinished roots are planned; stock used by several recipes is reserved once; section-produced intermediates are reused before buying. A blocked or locked recipe must not inflate the shopping list.
+- Preview a section and check aggregated quantities. Start automatic training: observe active range progress, grouped NPC shop visits, and rechecking after each purchase/craft. Verify higher levels unlocking do not interrupt the active section. Try a single selected recipe and disable section batching.
+- Try an inexpensive NPC item with a lower market price, compare full stacks and tax and the board travel fee. Test cheaper-per-unit oversized stacks, market price changes, stale/failed quote responses, another world, and multiple discounted items sharing one market visit. Confirm no purchase uses a Universalis listing ID and no amount exceeds either gil limit. Test a partial/insufficient budget and check fallback to current recipe; vendor and market failures are logged.
+- Verify UI progress, range dropdown, preview, per-material market tooltip, and combined export. Live in-game behavior and rate-limit recovery still require client validation.

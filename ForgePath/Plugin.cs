@@ -116,6 +116,7 @@ public sealed class Plugin : IDalamudPlugin
             try { trainer.Stop("ForgePath unloaded."); }
             catch (Exception ex) { Log.Warning($"ForgePath shutdown: {ex.Message}"); }
         }
+        trainer.DisposeQuotes();
         market.Dispose();
         PluginInterface.UiBuilder.Draw -= windows.Draw;
         PluginInterface.UiBuilder.OpenMainUi -= Open;

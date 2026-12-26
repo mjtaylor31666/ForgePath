@@ -13,6 +13,7 @@ internal sealed class MainWindow : Window
     private string search = "";
     private bool readyOnly;
     private uint? selected;
+    private int sectionFilter;
     private string? settingsNotice, materialNotice;
     private int page;
     private readonly Vector4 accent = new(0.36f, 0.76f, 0.79f, 1);
@@ -113,6 +114,14 @@ internal sealed class MainWindow : Window
         ImGui.TextColored(good, $"{v.Completed:N0} / {v.Total:N0}");
         ImGui.ProgressBar(v.Total > 0 ? (float)v.Completed / v.Total : 0, new Vector2(-1, 0),
             $"{v.Total-v.Completed:N0} unfinished");
+        if (v.ActiveSection is { } band)
+        {
+            var bandRows = v.Rows.Where(r => band.Contains(r.Recipe.Level)).ToArray();
+            int complete = bandRows.Count(r => r.Complete);
+            ImGui.TextColored(accent, $"Active section Lv. {band} [{complete}/{bandRows.Length}]");
+            ImGui.ProgressBar(bandRows.Length > 0 ? (float)complete / bandRows.Length : 0, new Vector2(-1, 0),
+                $"{bandRows.Count(r => !r.Complete && r.Eligible && r.Blocked == null)} eligible unfinished");
+        }
         ImGui.TextDisabled($"Equipped job: {Trainer.JobName(v.CurrentJob)}  •  {v.Rows.Count(r => !r.Complete && r.Eligible):N0} unlocked unfinished");
         if (!v.BlacksmithNotebookReady && !v.Running) ImGui.TextDisabled("Start Trainer will switch to Blacksmith and open its notebook.");
         ImGui.Spacing();
@@ -145,7 +154,7 @@ internal sealed class MainWindow : Window
         }
         if (v.Materials is { Targets.Count: > 0 } materials)
         {
-            ImGui.TextColored(warn, $"{materials.Targets.Count} missing material type(s) • {materials.Recipe.Name}");
+            ImGui.TextColored(warn, $"{materials.Targets.Count} missing material type(s) • {materials.Label}");
             if (ImGui.Button("View materials")) page = 2;
             ImGui.SameLine();
         }
@@ -203,7 +212,36 @@ internal sealed class MainWindow : Window
         if (ImGui.Checkbox("Show locked recipes", ref showLocked))
         { plugin.Config.ShowLocked = showLocked; plugin.Save(); }
 
+        ImGui.SetNextItemWidth(210);
+        string sectionLabel = "All level sections";
+        if (sectionFilter > 0)
+        {
+            var selectedBand = RecipeBand.ForLevel(sectionFilter);
+            var selectedRows = v.Rows.Where(r => selectedBand.Contains(r.Recipe.Level)).ToArray();
+            sectionLabel = $"{selectedBand} [{selectedRows.Count(r => r.Complete)}/{selectedRows.Length}]";
+        }
+        if (ImGui.BeginCombo("Level section", sectionLabel))
+        {
+            if (ImGui.Selectable("All level sections", sectionFilter == 0)) sectionFilter = 0;
+            foreach (var group in v.Rows.GroupBy(r => RecipeBand.ForLevel(r.Recipe.Level)).OrderByDescending(g => g.Key.Min))
+                if (ImGui.Selectable($"{group.Key} [{group.Count(r => r.Complete)}/{group.Count()}]", sectionFilter == group.Key.Min))
+                { sectionFilter = group.Key.Min; selected = null; }
+            ImGui.EndCombo();
+        }
+        if (sectionFilter > 0)
+        {
+            ImGui.BeginDisabled(!v.LogReady);
+            if (ImGui.Button("Preview section materials"))
+            { int min = sectionFilter; plugin.Enqueue(t => t.InspectSection(min)); page = 2; }
+            ImGui.EndDisabled();
+            ImGui.SameLine();
+            ImGui.BeginDisabled(v.Running || v.Paused || !v.Artisan || !v.Rows.Any(r => !r.Complete && r.Eligible && RecipeBand.ForLevel(r.Recipe.Level).Min == sectionFilter));
+            if (ImGui.Button("Train this section"))
+            { int min = sectionFilter; plugin.Enqueue(t => t.StartSection(min)); page = 0; }
+            ImGui.EndDisabled();
+        }
         var list = v.Rows.Where(r => !r.Complete &&
+                (sectionFilter == 0 || RecipeBand.ForLevel(r.Recipe.Level).Min == sectionFilter) &&
                 (!readyOnly || r.Eligible && r.Blocked == null) &&
                 (plugin.Config.ShowLocked || r.Eligible) &&
                 (string.IsNullOrWhiteSpace(search) || r.Recipe.Name.Contains(search, StringComparison.OrdinalIgnoreCase) ||
@@ -272,7 +310,7 @@ internal sealed class MainWindow : Window
     {
         ImGui.TextColored(accent, "MATERIALS & PREFLIGHT");
         ImGui.TextWrapped("Missing quantities account for items already in your bags and required subcrafts.");
-        if (ImGui.Button("Follow current recipe")) plugin.Enqueue(t => t.InspectMaterials(null));
+        if (ImGui.Button("Follow current task")) plugin.Enqueue(t => t.InspectMaterials(null));
         ImGui.SameLine();
         if (ImGui.Button("Preview next recipe")) plugin.Enqueue(t => t.PreviewNext());
         ImGui.SameLine();
@@ -283,11 +321,18 @@ internal sealed class MainWindow : Window
             return;
         }
         ImGui.Separator();
-        ImGui.TextColored(good, report.Recipe.Name);
-        ImGui.SameLine();
-        ImGui.TextDisabled($"Lv. {report.Recipe.Level}");
+        ImGui.TextColored(good, report.Label);
+        if (report.Section is { } section)
+        {
+            ImGui.TextDisabled($"{section.Included.Count}/{section.EligibleCount} eligible recipes in this shopping plan • {section.Deferred.Count} deferred");
+            if (section.Deferred.Count > 0 && ImGui.TreeNode("Deferred recipes (unavailable materials)"))
+            { foreach (var r in section.Deferred) ImGui.BulletText(r.Name); ImGui.TreePop(); }
+        }
+        else { ImGui.SameLine(); ImGui.TextDisabled($"Lv. {report.Recipe.Level}"); }
+        if (!string.IsNullOrEmpty(v.PriceStatus)) ImGui.TextWrapped(v.PriceStatus);
         if (!v.LogReady) ImGui.TextColored(warn, "Last calculated targets; refresh after the game log loads.");
-        if (report.Targets.Count == 0) ImGui.TextColored(good, "All required materials are available.");
+        if (report.Targets.Count == 0) ImGui.TextColored(good, report.Section is { Included.Count: 0 }
+            ? "No eligible recipes have an obtainable material plan yet." : "All required materials in this plan are available.");
         if (report.Targets.Count > 0 && ImGui.BeginTable("MissingMaterials", 5,
             ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable | ImGuiTableFlags.ScrollY,
             new Vector2(0, Math.Clamp(ImGui.GetContentRegionAvail().Y - 225, 125, 350))))
@@ -306,8 +351,18 @@ internal sealed class MainWindow : Window
                 ImGui.TableNextColumn(); ImGui.TextUnformatted(row.Have.ToString());
                 ImGui.TableNextColumn(); ImGui.TextColored(warn, row.Missing.ToString());
                 ImGui.TableNextColumn(); ImGui.TextUnformatted(row.Target.ToString());
-                ImGui.TableNextColumn(); ImGui.TextColored(row.Source == MaterialSource.Manual ? warn : accent,
+                ImGui.TableNextColumn();
+                var discount = v.Discounts?.FirstOrDefault(d => d.Target.ItemId == row.ItemId);
+                ImGui.TextColored(row.Source == MaterialSource.Manual ? warn : accent, discount != null ? "Market (save)" :
                     row.Source == MaterialSource.Manual && row.Gatherable ? "Gather manually" : row.Source.ToString());
+                if (discount != null && ImGui.IsItemHovered())
+                {
+                    ImGui.BeginTooltip();
+                    ImGui.TextUnformatted($"Universalis estimate: {discount.EstimatedCost:N0} gil incl. tax");
+                    ImGui.TextUnformatted($"NPC: {(long)discount.VendorUnitPrice * discount.Target.Missing:N0} gil before travel");
+                    ImGui.TextUnformatted($"Live purchase cap for this material: {discount.SpendCap:N0} gil");
+                    ImGui.EndTooltip();
+                }
             }
             ImGui.EndTable();
         }
@@ -384,7 +439,10 @@ internal sealed class MainWindow : Window
 
         ImGui.Spacing(); ImGui.Separator(); ImGui.Text("Materials");
         changed |= Check("Buy missing materials from NPC gil shops", c.AutoBuy, x => c.AutoBuy = x);
-        changed |= Check("Buy all missing materials per recipe in grouped shop visits", c.BatchPurchases, x => c.BatchPurchases = x);
+        changed |= Check("Group missing materials into shop visits", c.BatchPurchases, x => c.BatchPurchases = x);
+        changed |= Check("Batch all unfinished recipes in each 5-level section", c.BatchLevelRanges, x => c.BatchLevelRanges = x);
+        changed |= Check("Compare Universalis prices before buying NPC materials", c.CompareUniversalis, x => c.CompareUniversalis = x);
+        if (c.CompareUniversalis) ImGui.TextWrapped("Current-world public quotes are advisory (max 30 minutes old). Live complete stacks, tax, travel and your gil limits decide whether to buy; otherwise use NPCs.");
         int budget = c.GilBudget, price = c.MaxUnitPrice;
         ImGui.SetNextItemWidth(125);
         if (ImGui.InputInt("Overall materials & travel budget (gil)", ref budget))
@@ -406,10 +464,10 @@ internal sealed class MainWindow : Window
         ImGui.SetNextItemWidth(125);
         if (ImGui.InputInt("Minimum auto-mount distance (yalms)", ref mountDistance))
         { c.ShopMountDistance = Math.Clamp(mountDistance, 5, 200); changed = true; }
-        ImGui.TextWrapped("Grouped shopping favors vendors carrying the most needed ingredients. Each purchase is verified; shop teleports count toward the session budget.");
+        ImGui.TextWrapped("Grouped shopping favors shops carrying the most missing materials. Completed and locked recipes are excluded. Each purchase is verified; teleports count toward the session budget.");
         ImGui.Separator();
         ImGui.TextColored(accent, "MARKET BOARD FALLBACK");
-        changed |= Check("Buy from the Market Board only when other sources fail", c.AutoMarket, x => c.AutoMarket = x);
+        changed |= Check("Use Market Board for cheaper NPC materials or as a last resort", c.AutoMarket, x => c.AutoMarket = x);
         if (c.AutoMarket)
         {
             int mb = c.MarketBudget, mp = c.MarketMaxUnitPrice, extra = c.MarketMaxExtra;
@@ -475,3 +533,4 @@ internal sealed class MainWindow : Window
         }
     }
 }
+

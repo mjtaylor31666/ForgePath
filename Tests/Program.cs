@@ -300,5 +300,47 @@ Check(!MarketPurchaseChecks.RowMatches("1,250","20","2,500","2,625",purchase), "
 Check(!MarketPurchaseChecks.RowMatches("1,250","2","2,500","2,626",purchase), "Reject changed displayed total");
 Check(MarketPurchaseChecks.IsPurchasePrompt("Purchase this item for 2,625 gil?"), "Recognize standard purchase prompt");
 Check(!MarketPurchaseChecks.IsPurchasePrompt("Teleport to Limsa Lominsa?"), "Do not approve unrelated dialog");
+RecipeInfo InBand(uint id, int level, uint output, int yield, params Need[] ingredients) =>
+    new(id, $"band recipe {id}", level, output, yield, ingredients);
+var b1 = InBand(201,21,301,1,N(401,3));
+var b2 = InBand(202,25,302,1,N(401,4));
+var b3 = InBand(203,26,303,1,N(401,20));
+var b4 = InBand(204,24,304,1,N(999,1),N(402,5));
+var band21 = RecipeBand.ForLevel(25);
+Check(band21 == new RecipeBand(21,25) && RecipeBand.ForLevel(26).Min == 26 && RecipeBand.ForLevel(100).Max == 100, "Crafting log five-level boundaries");
+Check(RecipeBands.Choose([b1,b3],band21) == band21 && RecipeBands.Choose([b3],band21)?.Min == 26, "Finish active range before moving up");
+var section = new MaterialPlanner([b1,b2,b3,b4], id=>id==401?2:0,id=>id is 401 or 402,_=>false,_=>false,_=>true).BuildSection(band21,[b1,b2,b3,b4])!;
+Check(section.Section!.Included.Count == 2 && section.Section.Deferred.Count == 1, "Exclude recipes outside band and defer impossible roots");
+Check(section.Targets.Single().ItemId == 401 && section.Targets.Single().Missing == 5 && section.Targets.Single().Target == 7, "Shared bag stock used only once across two recipes");
+var intermediate = InBand(205,21,305,3,N(403,1));
+var consumer = InBand(206,25,306,1,N(305,2));
+var secondConsumer = InBand(207,23,307,1,N(305,1));
+var sharedSection = new MaterialPlanner([intermediate,consumer,secondConsumer],_=>0,id=>id is 403 or 305,_=>false,_=>false,_=>true)
+    .BuildSection(band21,[consumer,secondConsumer,intermediate])!;
+Check(sharedSection.Section!.Included[0].Id == intermediate.Id && sharedSection.Targets.Single().ItemId == 403 &&
+    sharedSection.Targets.Single().Missing == 1, "Craft an unfinished section intermediate first; reuse output instead of buying it");
+Check(sharedSection.Crafts.Single(c=>c.Recipe.Id==intermediate.Id).Quantity == 1, "Do not duplicate first-time intermediate synthesis");
+var quoteTarget = new MaterialTarget(10,"ore",0,5,5,MaterialSource.Vendor,false);
+var quoteVendors = new[] { new VendorComparison(quoteTarget,100u) };
+var discount = PriceComparison.Cheaper(quoteVendors,_=>[M(900,5,50)],0,1000,200,100);
+Check(discount.Count==1 && discount[0].EstimatedCost==263 && discount[0].SpendCap==399, "Complete tax-inclusive market stack plus travel beats NPC");
+Check(PriceComparison.Cheaper(quoteVendors,_=>[M(901,99,1)],5,1000,200,0).Count==0, "Cheap per-unit oversized stack is not a saving");
+Check(PriceComparison.Cheaper(quoteVendors,_=>[M(902,5,99)],0,1000,200,0).Count==0, "Tax makes apparently cheaper market price more expensive");
+Check(PriceComparison.Cheaper(quoteVendors,_=>[M(903,5,50)],0,1000,200,250).Count==0, "Market travel can erase savings");
+var otherTarget = quoteTarget with { ItemId=11 };
+var groupedDiscount = PriceComparison.Cheaper([new(quoteTarget,100),new(otherTarget,100)],
+    id=>[M(id,5,60,0,id)],0,1000,200,250);
+Check(groupedDiscount.Count==2, "Share a single market travel fee across the batch");
+var quoteNow = DateTime.UtcNow;
+long stamp = new DateTimeOffset(quoteNow).ToUnixTimeMilliseconds();
+using var quoteDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(new {
+    itemID=10,worldID=63,lastUploadTime=stamp,listings=new[]{
+        new {pricePerUnit=50,quantity=5,tax=13,hq=false,onMannequin=false,worldID=63},
+        new {pricePerUnit=1,quantity=99,tax=5,hq=false,onMannequin=true,worldID=63}
+    } }));
+var parsedQuotes = UniversalisQuotes.Parse(quoteDoc.RootElement,63,[10u],quoteNow);
+Check(parsedQuotes[10].Count==1 && parsedQuotes[10][0].Cost==263, "Use current-world valid Universalis listing only");
+Check(UniversalisQuotes.Parse(quoteDoc.RootElement,64,[10u],quoteNow).Count==0, "Never compare another world's price");
+Check(UniversalisQuotes.Parse(quoteDoc.RootElement,63,[10u],quoteNow.AddHours(1)).Count==0, "Stale quote falls back to NPC");
 Console.WriteLine($"{checks} planner, crafting-handoff and material-export checks passed.");
 

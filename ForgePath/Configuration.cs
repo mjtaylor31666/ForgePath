@@ -14,6 +14,8 @@ public sealed class Configuration : IPluginConfiguration
     public int MarketMaxUnitPrice { get; set; } = 2000;
     public int MarketMaxExtra { get; set; } = 5;
     public bool BatchPurchases { get; set; } = true;
+    public bool BatchLevelRanges { get; set; } = true;
+    public bool CompareUniversalis { get; set; } = true;
     public bool MountForShops { get; set; } = true;
     public bool FlyForShops { get; set; } = true;
     public int ShopMountDistance { get; set; } = 20;
@@ -49,3 +51,4 @@ public sealed class Configuration : IPluginConfiguration
     public bool HasVendorPosition => VendorTerritory != 0;
     public Vector3 VendorPosition => new(VendorX, VendorY, VendorZ);
 }
+

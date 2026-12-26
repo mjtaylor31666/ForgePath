@@ -3,7 +3,7 @@
     "Author": "ForgePath Contributors",
     "Name": "ForgePath",
     "InternalName": "ForgePath",
-    "AssemblyVersion": "0.3.3.0",
+    "AssemblyVersion": "0.3.4.0",
     "Description": "Track unfinished Blacksmith recipes and coordinate Artisan, vnavmesh and GatherBuddy Reborn.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/mjtaylor31666/ForgePath",
@@ -20,11 +20,11 @@
     "LoadPriority": 0,
     "Punchline": "Blacksmith crafting-log progression and material planning.",
     "AcceptsFeedback": true,
-    "DownloadLinkInstall": "https://github.com/mjtaylor31666/ForgePath/releases/download/v0.3.3.0/latest.zip",
-    "DownloadLinkUpdate": "https://github.com/mjtaylor31666/ForgePath/releases/download/v0.3.3.0/latest.zip",
+    "DownloadLinkInstall": "https://github.com/mjtaylor31666/ForgePath/releases/download/v0.3.4.0/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/mjtaylor31666/ForgePath/releases/download/v0.3.4.0/latest.zip",
     "IsHide": false,
     "IsTestingExclusive": false,
     "DownloadCount": 0,
-    "LastUpdate": 1798292263
+    "LastUpdate": 1798293628
   }
 ]

@@ -8,8 +8,8 @@ using FFXIVClientStructs.FFXIV.Client.UI.Info;
 namespace ForgePath;
 
 /// <summary>Uses the game's active, verified market board agent and its native
-/// listing/purchase functions. No remote prices, arbitrary packets or guessed UI
-/// callback indices. A fresh response and exact live listing are required.</summary>
+/// listing and purchase UI. Exact live listing metadata and a newly opened
+/// matching result window (or a fresh server receipt) are required.</summary>
 internal unsafe sealed class MarketBoard : IDisposable
 {
     private readonly IMarketBoard events;
@@ -17,7 +17,13 @@ internal unsafe sealed class MarketBoard : IDisposable
     private readonly IGameGui gui;
     private readonly object sync = new();
     private uint itemId, requestedQuantity;
-    private bool gotOfferings, gotPurchase, selectedMatch;
+    private bool gotOfferings, gotPurchase, selectedMatch, requestObserved, requestMismatch, confirmationSent;
+    private MarketOffer? pendingOffer;
+    private ulong pendingRetainer;
+    private DateTime visibleSince, purchaseClicked;
+    private ulong visibleSignature;
+    private bool visibleProof;
+    public string PurchaseStatus { get; private set; } = "Waiting for listing selection.";
     private DateTime lastOffering;
     private string searchStatusDetail = "";
     private string searchName = "";
@@ -30,17 +36,23 @@ internal unsafe sealed class MarketBoard : IDisposable
         this.events = events; this.vendor = vendor; this.gui = gui;
         events.OfferingsReceived += OnOfferings;
         events.ItemPurchased += OnPurchased;
+        events.PurchaseRequested += OnPurchaseRequested;
     }
 
     private void OnOfferings(IMarketBoardCurrentOfferings result)
     {
         lock (sync)
         {
-            if (!selectedMatch || itemId == 0 || result.ItemListings.Count == 0 ||
-                result.ItemListings.Any(x => x.ItemId != itemId)) return;
-            gotOfferings = true;
-            lastOffering = DateTime.UtcNow;
-            foreach (var listing in result.ItemListings) freshListings.Add(listing.ListingId);
+            if (!selectedMatch || itemId == 0) return;
+            // A packet may include empty/other entries; keep only the precise
+            // catalog's nonzero listing IDs, never reject its valid rows.
+            foreach (var listing in result.ItemListings)
+            {
+                if (listing.ItemId != itemId || listing.ListingId == 0) continue;
+                gotOfferings = true;
+                lastOffering = DateTime.UtcNow;
+                freshListings.Add(listing.ListingId);
+            }
         }
     }
     private void OnPurchased(IMarketBoardPurchase result)
@@ -50,15 +62,34 @@ internal unsafe sealed class MarketBoard : IDisposable
                 gotPurchase = true;
     }
 
+    private void OnPurchaseRequested(IMarketBoardPurchaseHandler result)
+    {
+        lock (sync)
+        {
+            if (pendingOffer is not { } offer) return;
+            bool exact = result.ListingId == offer.ListingId && result.RetainerId == pendingRetainer &&
+                result.CatalogId % 1_000_000 == offer.ItemId && result.ItemQuantity == offer.Quantity &&
+                result.PricePerUnit == offer.UnitPrice && result.IsHq == offer.HQ &&
+                (long)result.ItemQuantity * result.PricePerUnit + result.TotalTax <= offer.Cost;
+            requestMismatch |= !exact;
+            requestObserved |= exact;
+        }
+    }
+
     private readonly MarketQueryFlow query = new();
     private InfoProxyItemSearch* Proxy()
     {
         if (!vendor.MarketReady) return null;
+        // The result window belongs to AgentItemSearch. Prefer its actual
+        // listing cache over a separately resolved module pointer.
+        var agent = AgentItemSearch.Instance();
+        if (agent != null && agent->InfoProxyItemSearch != null) return agent->InfoProxyItemSearch;
         var info = InfoModule.Instance();
         return info == null ? null : (InfoProxyItemSearch*)info->GetInfoProxyById(InfoProxyId.ItemSearch);
     }
     public bool Ready => vendor.MarketReady;
-    public bool Confirmed { get { lock (sync) return gotPurchase; } }
+    public bool Confirmed { get { lock (sync) return gotPurchase && !requestMismatch; } }
+    public bool PurchaseMismatch { get { lock (sync) return requestMismatch; } }
 
     private AddonItemSearch* SearchAddon()
     {
@@ -139,6 +170,7 @@ internal unsafe sealed class MarketBoard : IDisposable
     private void ArmQuery()
     {
         lock (sync) { selectedMatch = true; gotOfferings = false; freshListings.Clear(); lastOffering = DateTime.MinValue; }
+        visibleProof = false; visibleSince = DateTime.MinValue; visibleSignature = 0;
     }
 
     private void RequestExact(InfoProxyItemSearch* proxy)
@@ -169,6 +201,17 @@ internal unsafe sealed class MarketBoard : IDisposable
         var addon = SearchAddon();
         var agent = AgentItemSearch.Instance();
         int index = FindExactRow(addon, agent);
+        var result = ResultAddon(proxy);
+        // The exact new result window is also authoritative if Dalamud's
+        // offering hook missed a response. It must match the native cache
+        // and remain stable across multiple game frames.
+        visibleProof = query.NameSubmitted || query.QuerySent
+            ? CheckVisibleResults(result, proxy, now) : false;
+        if (visibleProof)
+        {
+            SearchStatus = $"Verified {proxy->ListingCount} live, rendered listings for {searchName}.";
+            return true;
+        }
         var action = query.Next(now, vendor.MarketReady, addon != null && addon->SearchTextInput != null,
             index >= 0, fresh, quiet);
         switch (action)
@@ -177,6 +220,7 @@ internal unsafe sealed class MarketBoard : IDisposable
                 if (addon == null) break;
                 // SetText/change and submit occur on separate ticks so the client
                 // has a chance to process the text and enable the Search button.
+                ArmQuery();
                 addon->RunSearch(false);
                 SearchStatus = $"Submitted Market Board search for {searchName} (#{itemId}).";
                 searchStatusDetail = SearchStatus;
@@ -213,8 +257,10 @@ internal unsafe sealed class MarketBoard : IDisposable
                 }
                 break;
         }
-        if (action == MarketQueryAction.Wait && !fresh)
-            SearchStatus = $"{(string.IsNullOrEmpty(searchStatusDetail) ? $"Searching for {searchName}." : searchStatusDetail)} (waiting={proxy->WaitingForListings}, rows={proxy->ListingCount}, request={proxy->CurrentRequestId})";
+        if (result != null && !visibleProof)
+            SearchStatus = $"Waiting for the exact rendered sale rows for {searchName} (visible {result->ListItemsCount}, native {proxy->ListingCount}, server receipt {fresh}).";
+        else if (action == MarketQueryAction.Wait && !fresh)
+            SearchStatus = $"{(string.IsNullOrEmpty(searchStatusDetail) ? $"Searching for {searchName}." : searchStatusDetail)} (waiting={proxy->WaitingForListings}, rows={proxy->ListingCount}, request={proxy->CurrentRequestId}, rendered={result != null})";
         return false;
     }
 
@@ -234,39 +280,142 @@ internal unsafe sealed class MarketBoard : IDisposable
         var list = new List<MarketOffer>();
         lock (sync)
             for (int i = 0; i < proxy->ListingCount; i++)
-                if (Read(proxy->Listings[i], itemId) is { } offer && freshListings.Contains(offer.ListingId))
+                if (Read(proxy->Listings[i], itemId) is { } offer && (visibleProof || freshListings.Contains(offer.ListingId)))
                     list.Add(offer);
         return list;
     }
 
+    private AddonItemSearchResult* ResultAddon(InfoProxyItemSearch* proxy)
+    {
+        var agent = AgentItemSearch.Instance();
+        if (!vendor.MarketResultReady || agent == null || agent->InfoProxyItemSearch != proxy ||
+            agent->ResultItemId != itemId || proxy->SearchItemId != itemId) return null;
+        return gui.GetAddonByName<AddonItemSearchResult>("ItemSearchResult");
+    }
+
+    private static bool RowMatches(AddonItemSearchResult.ResultItem row, MarketOffer offer)
+        => row.Price.HasValue && row.Quantity.HasValue && row.IsHq == offer.HQ &&
+           MarketPurchaseChecks.RowMatches(row.Price.ToString(), row.Quantity.ToString(),
+               row.TotalPrice.HasValue ? row.TotalPrice.ToString() : "",
+               row.TotalPriceWithFee.HasValue ? row.TotalPriceWithFee.ToString() : "", offer);
+
+    private bool CheckVisibleResults(AddonItemSearchResult* result, InfoProxyItemSearch* proxy, DateTime now)
+    {
+        if (result == null || result->Results == null || result->ListItems == null ||
+            proxy->ListingCount is 0 or > 100 || result->ListItemsCount != proxy->ListingCount ||
+            result->Results->GetItemCount() != proxy->ListingCount)
+        { visibleSince = DateTime.MinValue; return false; }
+        ulong signature = 14695981039346656037ul;
+        for (int i = 0; i < result->ListItemsCount; i++)
+        {
+            var row = proxy->Listings[i];
+            if (row.ItemId != itemId || row.ListingId == 0 || row.Quantity == 0 || row.UnitPrice == 0)
+            { visibleSince = DateTime.MinValue; return false; }
+            // Check every rendered row against the native cache; do not accept
+            // a stale window merely because it displays the right item name.
+            var offer = new MarketOffer(row.ListingId, row.ItemId, (int)row.Quantity, row.UnitPrice, row.TotalTax, row.IsHqItem);
+            if (!RowMatches(result->ListItems[i], offer))
+            { visibleSince = DateTime.MinValue; return false; }
+            signature = unchecked((signature ^ row.ListingId ^ ((ulong)row.UnitPrice << 32) ^ row.Quantity ^ row.TotalTax) * 1099511628211ul);
+        }
+        if (visibleSince == DateTime.MinValue || visibleSignature != signature)
+        { visibleSignature = signature; visibleSince = now; return false; }
+        return now - visibleSince >= TimeSpan.FromMilliseconds(900);
+    }
+
+    private AddonSelectYesno* Confirmation()
+    {
+        var addon = gui.GetAddonByName<AddonSelectYesno>("SelectYesno");
+        return addon != null && addon->AtkUnitBase.IsVisible ? addon : null;
+    }
+
+    private static bool StagedMatches(LastPurchasedMarketboardItem last, MarketOffer offer, ulong retainer) =>
+        last.ListingId == offer.ListingId && last.RetainerId == retainer &&
+        last.ItemId % 1_000_000 == offer.ItemId && last.Quantity == offer.Quantity &&
+        last.UnitPrice == offer.UnitPrice && last.IsHqItem == offer.HQ &&
+        (long)last.Quantity * last.UnitPrice + last.TotalTax <= offer.Cost;
+
     public bool Purchase(MarketOffer offer, DateTime now, int shortage, int maxExtra, long budget, int maxUnitPrice)
     {
-        if (!ResultsReady(now) || offer.ItemId != itemId || shortage <= 0 ||
-            offer.Quantity > shortage + Math.Clamp(maxExtra, 0, 99) || offer.Cost > budget ||
-            offer.Cost > (long)maxUnitPrice * offer.Quantity) return false;
+        if (!MarketPurchaseChecks.WithinLimits(offer, itemId, shortage, maxExtra, budget, maxUnitPrice))
+        { PurchaseStatus = "Listing no longer meets the quantity, gil or unit-price limits."; return false; }
         var proxy = Proxy();
-        if (proxy == null || proxy->ListingCount > 100 || proxy->SearchItemId != itemId) return false;
+        if (proxy == null || (nint)proxy != proxyAddress || proxy->ListingCount > 100 || proxy->SearchItemId != itemId)
+        { PurchaseStatus = "Waiting for the exact current listing cache."; return false; }
+        if (Confirmation() != null)
+        { PurchaseStatus = "A confirmation dialog is already open; close it before ForgePath selects a listing."; return false; }
+        var result = ResultAddon(proxy);
+        if (result == null || result->Results == null || result->ListItems == null)
+        { PurchaseStatus = "Waiting for the exact Market Board sale list to become visible."; return false; }
+        var list = result->Results;
+        if (result->ListItemsCount != proxy->ListingCount || list->GetItemCount() != proxy->ListingCount ||
+            (!list->IsItemInteractionEnabled && !list->IsItemClickEnabled))
+        { PurchaseStatus = $"Waiting for the listing list to become interactive (rendered {result->ListItemsCount}, native {proxy->ListingCount})."; return false; }
         lock (sync)
         {
-            if (!freshListings.Contains(offer.ListingId) || requestedQuantity != 0) return false;
+            if ((!visibleProof && !freshListings.Contains(offer.ListingId)) || requestedQuantity != 0)
+            { PurchaseStatus = "Listing is not fresh, or another purchase is already pending."; return false; }
             for (int i = 0; i < proxy->ListingCount; i++)
             {
-                ref var listing = ref proxy->Listings[i];
+                var listing = proxy->Listings[i];
                 if (Read(listing, itemId) != offer) continue;
-                fixed (MarketBoardListing* ptr = &listing)
-                    if (!proxy->SetLastPurchasedItem(ptr)) return false;
-                var last = proxy->LastPurchasedMarketboardItem;
-                if (last.ListingId != offer.ListingId || last.RetainerId != listing.RetainerId ||
-                    last.ItemId != offer.ItemId || last.Quantity != offer.Quantity || last.UnitPrice != offer.UnitPrice ||
-                    last.TotalTax != offer.Tax || last.IsHqItem != offer.HQ) return false;
-                // Reserve the single in-flight transaction before invoking the
-                // normal client purchase action; never retry an uncertain order.
+                if (!RowMatches(result->ListItems[i], offer) || list->GetItemDisabledState(i))
+                { PurchaseStatus = $"Listing {i + 1} is disabled or its displayed price/quantity differs from the verified listing."; return false; }
+                // Do not pre-fill the LastPurchased record: the native row
+                // click must select it. Arm observation before the click in
+                // case the client's purchase confirmations are disabled.
+                pendingOffer = offer; pendingRetainer = listing.RetainerId;
                 requestedQuantity = (uint)offer.Quantity;
-                gotPurchase = false;
-                return proxy->SendPurchaseRequestPacket();
+                gotPurchase = requestObserved = requestMismatch = confirmationSent = false;
+                purchaseClicked = now;
+                list->ScrollToItem((short)i);
+                list->SelectItem(i, false);
+                list->DispatchItemEvent(i, AtkEventType.ListItemClick);
+                PurchaseStatus = $"Selected listing {i + 1}: {offer.Quantity} × {searchName} for at most {offer.Cost:N0} gil; waiting for confirmation.";
+                return true;
             }
         }
+        PurchaseStatus = "The chosen listing changed or sold before it could be selected.";
         return false;
+    }
+
+    public void AdvancePurchase(DateTime now, bool allowed, uint gil)
+    {
+        MarketOffer? offer;
+        ulong retainer;
+        lock (sync)
+        {
+            if (requestMismatch) { PurchaseStatus = "Market request did not match the selected listing. No further purchase will be sent."; return; }
+            if (gotPurchase) { PurchaseStatus = "Server acknowledged purchase; waiting for inventory."; return; }
+            if (requestObserved) { PurchaseStatus = "Purchase request verified; waiting for server and inventory."; return; }
+            offer = pendingOffer; retainer = pendingRetainer;
+        }
+        if (offer == null) return;
+        if (!allowed || gil < offer.Cost)
+        { PurchaseStatus = "Market buying is disabled or available gil changed; confirmation withheld."; return; }
+        if (confirmationSent)
+        { PurchaseStatus = "Purchase confirmation submitted once; waiting for the game's response (check for an additional warning)."; return; }
+        if (now - purchaseClicked < TimeSpan.FromMilliseconds(500)) return;
+        var proxy = Proxy();
+        var dialog = Confirmation();
+        if (proxy == null || (nint)proxy != proxyAddress || proxy->SearchItemId != offer.ItemId)
+        { PurchaseStatus = "Board ownership or item changed; purchase confirmation withheld."; return; }
+        if (dialog == null)
+        { PurchaseStatus = "Listing selected, but no purchase dialog or request appeared. Waiting without clicking again."; return; }
+        if (!dialog->AtkUnitBase.IsReady || dialog->PromptText == null)
+        { PurchaseStatus = "Waiting for the purchase confirmation dialog to load."; return; }
+        if (!StagedMatches(proxy->LastPurchasedMarketboardItem, offer, retainer))
+        { PurchaseStatus = "The confirmation does not match the selected listing's item, seller, quantity or price. No purchase sent."; return; }
+        var prompt = dialog->PromptText->NodeText.ToString();
+        if (!MarketPurchaseChecks.IsPurchasePrompt(prompt))
+        { PurchaseStatus = $"Unrecognized confirmation: {prompt}. No automatic answer."; return; }
+        if (dialog->YesButton == null || dialog->YesButton->OwnerNode == null || !dialog->YesButton->IsEnabled)
+        { PurchaseStatus = "Purchase confirmation needs manual attention (Yes is disabled)."; return; }
+        // The standard SelectYesno affirmative callback, only for a newly
+        // opened purchase prompt after our own exact row selection.
+        confirmationSent = true;
+        dialog->AtkUnitBase.FireCallbackInt(0);
+        PurchaseStatus = $"Confirmed {offer.Quantity} × {searchName}; waiting for the game to report the purchase.";
     }
 
     public void Reset()
@@ -274,8 +423,11 @@ internal unsafe sealed class MarketBoard : IDisposable
         lock (sync)
         {
             itemId = requestedQuantity = 0; gotOfferings = gotPurchase = selectedMatch = false; freshListings.Clear(); lastOffering = DateTime.MinValue;
+            pendingOffer = null; pendingRetainer = 0; requestMismatch = requestObserved = confirmationSent = false;
         }
         proxyAddress = 0;
+        visibleSince = purchaseClicked = DateTime.MinValue; visibleSignature = 0; visibleProof = false;
+        PurchaseStatus = "Waiting for listing selection.";
         searchName = ""; searchStatusDetail = ""; SearchStatus = "Waiting to search.";
     }
 
@@ -283,6 +435,7 @@ internal unsafe sealed class MarketBoard : IDisposable
     {
         events.OfferingsReceived -= OnOfferings;
         events.ItemPurchased -= OnPurchased;
+        events.PurchaseRequested -= OnPurchaseRequested;
         Reset();
     }
 }

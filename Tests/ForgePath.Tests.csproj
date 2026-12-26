@@ -14,6 +14,7 @@
     <Compile Include="../ForgePath/VendorTravel.cs" Link="VendorTravel.cs" />
     <Compile Include="../ForgePath/MarketQueryFlow.cs" Link="MarketQueryFlow.cs" />
     <Compile Include="../ForgePath/MarketHandoff.cs" Link="MarketHandoff.cs" />
+    <Compile Include="../ForgePath/MarketPurchaseChecks.cs" Link="MarketPurchaseChecks.cs" />
     <Compile Include="../ForgePath/MarketSelection.cs" Link="MarketSelection.cs" />
   </ItemGroup>
 </Project>

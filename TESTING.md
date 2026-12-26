@@ -104,3 +104,9 @@
 - Open a fresh Item Search window with Partial Match checked and no search terms. Force a missing market-only material and confirm the name appears, the real search submits, and the exact ID is selected.
 - Verify stale WaitingForListings / IsPartialSearching flags do not prevent starting a search; if the name search fails, it must fall back once to a native item-ID request while the board remains open.
 - Verify no purchase is submitted on a prior item, cached listing, closed board or missing server receipt. Confirm a successful purchase only after a server response and inventory increase.
+
+## v0.3.6 purchase handoff regression
+- On a live board, search for a cheap market-only material. Check the result list becomes interactive; verify the correct row is selected, the standard purchase dialog confirmed once and server receipt plus inventory increase recorded.
+- Repeat with purchase confirmation disabled in the client. Observe the outgoing request without a second click. Change an item or price, close the board, display an unrelated dialog, and check another purchase is never sent.
+- Test over-budget/over-stack listings and insufficient gil; Activity should explain the limit or row mismatch. A preselection failure must not reserve the cost.
+- Test the normal English confirmation and a second warning/disabled button; only the verified ordinary purchase confirmation is automated. Check the remaining budget and next craft after a successful purchase.

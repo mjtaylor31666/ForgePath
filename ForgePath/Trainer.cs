@@ -1030,35 +1030,46 @@ internal sealed class Trainer(
         if (shortage == 0) { market.Reset(); SetPhase(Phase.MarketSearch, 20); return; }
         if (!config.AutoMarket || data.EmptySlots == 0)
         { Pause("Market purchasing disabled or inventory full. Check settings and resume."); return; }
-        var offers = MarketSelection.Choose(market.Offers(now), item.ItemId, shortage,
+        var live = market.Offers(now);
+        var offers = MarketSelection.Choose(live, item.ItemId, shortage,
             Math.Max(0, config.MarketMaxExtra - marketExtraUsed), MarketBudget, config.MarketMaxUnitPrice);
         if (offers.Count == 0)
         {
-            MarketLineFailed($"No affordable Market Board listing combination for {item.Name} (quantity, tax, budget, or stack limit).");
+            if (live.Count == 0)
+            {
+                if (now >= deadline) MarketLineFailed($"No purchasable live listings for {item.Name}: {market.SearchStatus}");
+                else if (status != market.SearchStatus) Say(market.SearchStatus);
+                return;
+            }
+            var lowest = live.MinBy(x => (x.Cost + x.Quantity - 1) / x.Quantity)!;
+            MarketLineFailed($"Market limits prevented buying {item.Name}: need {shortage}, {live.Count} listings; lowest tax-inclusive unit price {(lowest.Cost + lowest.Quantity - 1) / lowest.Quantity:N0} gil, stack {lowest.Quantity}, limit {config.MarketMaxUnitPrice:N0}/unit, remaining budget {MarketBudget:N0}, extra stack allowance {Math.Max(0, config.MarketMaxExtra - marketExtraUsed)}.");
             return;
         }
         var offer = offers[0];
-        // Commit only one exact listing, then require both the server response
-        // and full inventory increase before asking for fresh listings again.
         before = have;
         long budget = MarketBudget;
-        // Conservatively reserve a possibly submitted transaction even if its
-        // outcome is uncertain. A resume never reuses that reserved budget.
-        spent += offer.Cost; marketSpent += offer.Cost;
         if (!market.Purchase(offer, now, shortage, Math.Max(0, config.MarketMaxExtra - marketExtraUsed), budget, config.MarketMaxUnitPrice))
         {
-            Pause($"Market purchase for {item.Name} could not be safely submitted or verified. Check the board before resuming.");
+            // No action has been sent yet. Give the game time to finish
+            // rendering, and don't deduct gil for an unselected listing.
+            if (status != market.PurchaseStatus) Say(market.PurchaseStatus);
+            if (now >= deadline) Pause($"Market purchase was not started for {item.Name}: {market.PurchaseStatus}");
             return;
         }
+        // The row click can trigger a purchase immediately if confirmation
+        // is disabled in-game. Reserve its full cost once, never retry it.
+        spent += offer.Cost; marketSpent += offer.Cost;
         marketExtraUsed += Math.Max(0, offer.Quantity - shortage);
         purchaseExpected = checked(have + offer.Quantity);
-        Say($"Market Board: requested {offer.Quantity} × {item.Name} for {offer.Cost:N0} gil including tax.");
+        Say(market.PurchaseStatus);
         SetPhase(Phase.WaitMarketBuy, 30);
     }
 
     private void WaitMarketBuy(DateTime now)
     {
         if (pending?.Material is not { } item) { Pause("Market purchase target lost. Check inventory."); return; }
+        if (market.PurchaseMismatch)
+        { Pause($"Unexpected Market Board purchase request for {item.Name}. Check inventory and gil; no automatic retry."); return; }
         if (market.Confirmed && data.Count(item.ItemId) >= purchaseExpected)
         {
             Say($"Market purchase confirmed: {item.Name}.");
@@ -1066,7 +1077,9 @@ internal sealed class Trainer(
             SetPhase(Phase.MarketSearch, 20);
             return;
         }
-        if (now >= deadline) Pause($"Market purchase for {item.Name} was not confirmed. Check inventory and gil before resuming; no automatic retry.");
+        market.AdvancePurchase(now, config.AutoMarket && spent <= config.GilBudget && marketSpent <= config.MarketBudget, data.Gil);
+        if (status != market.PurchaseStatus) Say(market.PurchaseStatus);
+        if (now >= deadline) Pause($"Market purchase for {item.Name} was not confirmed: {market.PurchaseStatus} Check inventory and gil before resuming; no automatic retry.");
     }
 
     private void HoldForMaterials(string why, bool externalOnly = false)

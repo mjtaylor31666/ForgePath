@@ -288,5 +288,17 @@ query.Begin(t);
 query.Next(t.AddSeconds(1), true, true, false, false, false);
 query.Next(t.AddSeconds(2), true, true, true, false, false);
 Check(query.Next(t.AddSeconds(8), true, false, false, false, false) == MarketQueryAction.Wait && query.Next(t.AddSeconds(9), true, false, false, false, false) == MarketQueryAction.RequestExactItem, "Unanswered row selection gets one delayed exact fallback");
+var purchase = M(101,2,1250,125);
+Check(MarketPurchaseChecks.WithinLimits(purchase,10,2,0,2625,1313), "Verified listing fits exact quantity and tax-inclusive caps");
+Check(!MarketPurchaseChecks.WithinLimits(purchase,11,2,0,2625,1313), "Do not select wrong item ID");
+Check(!MarketPurchaseChecks.WithinLimits(purchase,10,1,0,2625,1313), "Do not select an oversized stack");
+Check(!MarketPurchaseChecks.WithinLimits(purchase,10,2,0,2624,1313), "Do not exceed total gil");
+Check(!MarketPurchaseChecks.WithinLimits(purchase,10,2,0,2625,1312), "Do not exceed tax-inclusive unit price");
+Check(MarketPurchaseChecks.RowMatches("1,250","2","2,500","2,625",purchase), "Rendered row matches native listing");
+Check(!MarketPurchaseChecks.RowMatches("1,251","2","2,500","2,625",purchase), "Reject changed visible unit price");
+Check(!MarketPurchaseChecks.RowMatches("1,250","20","2,500","2,625",purchase), "Reject different visible stack");
+Check(!MarketPurchaseChecks.RowMatches("1,250","2","2,500","2,626",purchase), "Reject changed displayed total");
+Check(MarketPurchaseChecks.IsPurchasePrompt("Purchase this item for 2,625 gil?"), "Recognize standard purchase prompt");
+Check(!MarketPurchaseChecks.IsPurchasePrompt("Teleport to Limsa Lominsa?"), "Do not approve unrelated dialog");
 Console.WriteLine($"{checks} planner, crafting-handoff and material-export checks passed.");
 

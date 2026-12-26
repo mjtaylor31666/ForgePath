@@ -214,3 +214,9 @@ See [TESTING.md](TESTING.md) for the planned verification sequence.
 - Start the search as soon as the owned Market Board interface and registered native listing proxy are available, regardless of stale native search/wait flags. Populate and submit the real text field in separate game ticks.
 - If the exact item row never appears or its listing request receives no response, submit one bounded exact-ID listing request using the already-open board. Require matching fresh server listing IDs and a settled response before buying; do not retry uncertain purchases.
 - Activity reports the actual material name and item ID, query strategy, server request status, and listing readiness. The same gil and stack limits apply.
+
+### v0.3.6 Market Board purchase handoff
+- Prefer the listing cache owned by the actual Market Board agent. Recognize newly opened, matching rendered results that are stable across game frames, even if the Dalamud offerings event was missed.
+- Use the game's listing UI to select a verified row and explicitly confirm the standard purchase dialog; compare the native staged listing ID, seller, item, quantity, price, tax and quality before confirming. Never answer unrelated dialogs or override disabled confirmation buttons.
+- Track the outbound purchase request and server acknowledgment. Wait for the inventory increase before continuing; never automatically retry a potentially submitted transaction.
+- Activity identifies price/stack/budget limits, rendered row mismatches, pending dialogs and server response status. A rejected listing before selection does not reserve gil. Limits are unchanged. The purchase prompt is recognized in English; an unknown or special/disabled warning requires manual attention.

@@ -18,6 +18,8 @@ internal unsafe sealed class Vendor(
     public const string Name = "Smydhaemr";
     public bool OpenedByUs { get; private set; }
     private uint openedTarget;
+    private ulong openedObjectId;
+    public float MarketInteractionDistance { get; set; } = MarketHandoff.ArrivalDistance;
     private nint openedHandler;
     public ShopRoute? Route { get; private set; }
     public string CurrentName => Route?.Offer.NpcName ?? Name;
@@ -126,8 +128,9 @@ internal unsafe sealed class Vendor(
         return true;
     }
 
-    public bool InRange => Find() is { } npc && objects.LocalPlayer is { } p &&
-        Vector3.Distance(npc.Position, p.Position) <= 4.0f;
+    public float DistanceToTarget => Find() is { } npc && objects.LocalPlayer is { } p
+        ? Vector3.Distance(npc.Position, p.Position) : float.PositiveInfinity;
+    public bool InRange => MarketHandoff.Near(DistanceToTarget, IsMarket ? MarketInteractionDistance : 4.0f);
 
     private AtkUnitBase* ShopAddon => gui.GetAddonByName<AtkUnitBase>("Shop");
     public bool ShopVisible => ShopAddon != null && ShopAddon->IsVisible && ShopAddon->IsReady;
@@ -136,8 +139,26 @@ internal unsafe sealed class Vendor(
         var addon = gui.GetAddonByName<AtkUnitBase>(name);
         return addon != null && addon->IsVisible;
     }
-    public bool MarketReady => IsMarket && OwnedTarget && MenuVisible("ItemSearch") &&
-        gui.GetAddonByName<AtkUnitBase>("ItemSearch")->IsReady;
+    public bool MarketVisible => MenuVisible("ItemSearch") || MenuVisible("ItemSearchResult");
+    private bool MarketOwned => IsMarket && OpenedByUs && openedObjectId != 0 &&
+        objects.LocalPlayer is { } p && objects.Any(o => o.GameObjectId == openedObjectId && IsExpected(o) &&
+            Vector3.Distance(o.Position, p.Position) <= 4.0f);
+    private bool ReadyMenu(string name)
+    {
+        var addon = gui.GetAddonByName<AtkUnitBase>(name);
+        return addon != null && addon->IsVisible && addon->IsReady;
+    }
+    public bool MarketReady => MarketOwned && (ReadyMenu("ItemSearch") || ReadyMenu("ItemSearchResult"));
+    public bool MarketSearchReady => MarketOwned && ReadyMenu("ItemSearch");
+    public bool MarketResultReady => MarketOwned && ReadyMenu("ItemSearchResult");
+    public void CloseMarketResults()
+    {
+        if (!MarketResultReady) return;
+        var addon = gui.GetAddonByName<AtkUnitBase>("ItemSearchResult");
+        if (addon != null) addon->Close(true);
+    }
+    public bool MarketOpeningBlocked => ShopVisible || MenuVisible("SelectString") || MenuVisible("SelectIconString") ||
+        MenuVisible("SelectYesno") || MenuVisible("Talk");
     private bool OwnedTarget => OpenedByUs && targets.Target is { } target &&
         IsExpected(target) && target.BaseId == openedTarget && InRange;
     public void SelectKnownShopMenu()
@@ -164,6 +185,25 @@ internal unsafe sealed class Vendor(
             match = i;
         }
         if (match >= 0) { clickedMenu = true; addon->FireCallbackInt(match); }
+    }
+
+    public string InteractMarket(bool alternate)
+    {
+        if (!IsMarket || MarketVisible || MarketOpeningBlocked) return "Waiting for an existing window to close.";
+        var npc = Find();
+        if (npc == null || !InRange) return "Market Board is outside the interaction distance.";
+        var ts = TargetSystem.Instance();
+        if (ts == null || npc.Address == 0) return "Market Board targeting unavailable.";
+        targets.Target = npc;
+        if (targets.Target?.GameObjectId != npc.GameObjectId) return "Could not set the exact Market Board target.";
+        openedObjectId = npc.GameObjectId; openedTarget = npc.BaseId; OpenedByUs = true;
+        if (alternate)
+        {
+            var result = ts->InteractWithObject((NativeObject*)npc.Address, true);
+            return $"Market Board interaction returned {result}.";
+        }
+        ts->OpenObjectInteraction((NativeObject*)npc.Address);
+        return "Used the game's object interaction to open Market Board.";
     }
 
     public void Interact()
@@ -230,7 +270,7 @@ internal unsafe sealed class Vendor(
 
     public void Close()
     {
-        if (OwnedTarget)
+        if (IsMarket ? MarketOwned : OwnedTarget)
         {
             if (IsMarket)
             {
@@ -250,7 +290,9 @@ internal unsafe sealed class Vendor(
         }
         OpenedByUs = false;
         openedTarget = 0;
+        openedObjectId = 0;
         openedHandler = 0;
     }
 }
 internal sealed record BuyResult(bool Submitted, bool Pending, long Cost, string Message, bool NotSold = false, int Quantity = 0);
+

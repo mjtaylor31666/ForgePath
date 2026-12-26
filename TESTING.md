@@ -92,3 +92,10 @@
   next listing, and no additional purchase is sent on timeout.
 - Check disabled Market Board, free-trial and untradeable items, no listings,
   a closed board, and regular NPC/gather/subcraft precedence.
+
+
+## v0.3.4 Market Board interaction regression
+- Start a market fallback from 5+ yalms away, including after mounted travel. Verify navigation continues past the old 4-yalm cutoff and the character stops and dismounts before interaction.
+- Stand just outside normal interaction range. Verify it closes in on foot, waits between attempts, and pauses after three unsuccessful opens. An already visible but loading board must not be interacted with again.
+- Observe the item name search, exact row selection, matching listing window and verified purchase (use a small gil budget and inexpensive material). Check a second material in the same visit. Verify unrelated/ambiguous/old search rows cannot produce a purchase.
+- Verify limits still reject overpriced or oversized listings; uncertain purchases must never retry automatically.

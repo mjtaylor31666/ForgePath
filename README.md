@@ -203,3 +203,9 @@ See [TESTING.md](TESTING.md) for the planned verification sequence.
   untradeable item or unaffordable listing returns to the manual-material
   workflow. An uncertain purchase pauses for inspection.
 - Live board search, listing and transaction behavior require in-game validation.
+
+
+### v0.3.4 Market Board interaction and search repair
+- Board approaches stop within 2.6 yalms rather than the NPC's 4-yalm range; vnavmesh uses a tighter approach tolerance. Failed interaction causes a closer on-foot approach and up to three spaced opening attempts. The actual board must be ready before acquisition advances.
+- The trainer now populates the real Market Board search field, waits for the rendered matches, selects the exact item ID, and waits for the matching live listing window and fresh server response. It closes its previous listing window before the next search.
+- Activity shows opening attempts, range and search status. Spending limits and the single-purchase/confirmation guard are unchanged. If the client refuses to open the board, the trainer pauses with a diagnostic instead of silently skipping the material.

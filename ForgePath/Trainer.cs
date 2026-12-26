@@ -29,6 +29,7 @@ internal sealed class Trainer(
     private DateTime nextTeleportScan;
     private bool nativeTravel;
     private readonly VendorTravel vendorTravel = new();
+    private readonly MarketHandoff marketHandoff = new();
     private bool flightPath, groundOnly, landingPathAttempted, landingForRoute;
     private DateTime landingStarted, descentStarted;
     private ShopVisit? shoppingVisit;
@@ -631,6 +632,7 @@ internal sealed class Trainer(
         purchaseExpected = 0;
         market.Reset(); marketLine = 0; marketExtraUsed = 0;
         vendorTravel.Reset();
+        marketHandoff.Reset(); vendor.MarketInteractionDistance = MarketHandoff.ArrivalDistance;
         flightPath = groundOnly = landingPathAttempted = landingForRoute = false;
     }
 
@@ -810,7 +812,7 @@ internal sealed class Trainer(
         { BeginLanding(now, true); return; }
         flightPath = action == VendorTravelAction.Fly;
         ownsNav = true;
-        if (!ipc.MoveNear(position, flightPath))
+        if (!ipc.MoveNear(position, flightPath, vendor.IsMarket ? MarketHandoff.PathTolerance : 2.5f))
         {
             if (flightPath) { FallBackToGround(now, "vnavmesh could not start a flight path."); return; }
             RejectVendor("vnavmesh could not start the vendor route."); return;
@@ -894,6 +896,13 @@ internal sealed class Trainer(
             SetPhase(Phase.Navigate, 110);
             return;
         }
+        if (vendor.IsMarket)
+        {
+            marketHandoff.Begin(now);
+            SetPhase(Phase.OpenShop, 45);
+            Say($"At the Market Board ({vendor.DistanceToTarget:F1} yalms). Waiting for interaction.");
+            return;
+        }
         vendor.Interact();
         SetPhase(Phase.OpenShop, 15);
         Say(vendor.IsMarket ? "Opening the Market Board." : $"Opening {vendor.CurrentName}'s gil shop.");
@@ -903,9 +912,27 @@ internal sealed class Trainer(
     {
         if (vendor.IsMarket)
         {
-            if (market.Ready) { SetPhase(Phase.MarketSearch, 20); return; }
-            if (now >= deadline) RejectVendor("Market Board could not be opened or verified.");
-            return;
+            if (vendor.MarketVisible && !vendor.OpenedByUs)
+            { Pause("A Market Board window was already open. Close it and resume ForgePath."); return; }
+            bool busy = VendorTravelBusy || condition.Any(ConditionFlag.Mounted, ConditionFlag.InFlight, ConditionFlag.Jumping) ||
+                vendor.MarketOpeningBlocked || (ipc.NavLoaded && ipc.NavBusy);
+            vendor.MarketInteractionDistance = marketHandoff.Distance;
+            switch (marketHandoff.Next(now, market.Ready, vendor.MarketVisible, busy, vendor.InRange))
+            {
+                case MarketOpenAction.Ready:
+                    Say("Market Board interface verified. Searching for missing materials.");
+                    SetPhase(Phase.MarketSearch, 25); return;
+                case MarketOpenAction.Approach:
+                    groundOnly = true; vendorTravel.Reset();
+                    Say($"Moving closer to Market Board ({vendor.DistanceToTarget:F1} yalms)." );
+                    SetPhase(Phase.Navigate, 25); return;
+                case MarketOpenAction.Interact:
+                    Say($"Opening Market Board (attempt {marketHandoff.Attempts}/3, {vendor.DistanceToTarget:F1} yalms). {vendor.InteractMarket(marketHandoff.Attempts == 2)}");
+                    return;
+                case MarketOpenAction.TimedOut:
+                    Pause($"Market Board did not open after {marketHandoff.Attempts} attempts ({vendor.DistanceToTarget:F1} yalms). Move right next to it and resume."); return;
+                default: return;
+            }
         }
         if (vendor.Ready) { SetPhase(Phase.Buy, 15); return; }
         vendor.SelectKnownShopMenu();
@@ -979,10 +1006,10 @@ internal sealed class Trainer(
         if (pending?.Material is not { } item) { RejectVendor("Market target lost."); return; }
         if (!market.Ready) { if (now >= deadline) RejectVendor("Market Board closed."); return; }
         if (marketLine != item.ItemId) { marketLine = item.ItemId; marketExtraUsed = 0; }
-        if (market.Search(item.ItemId, now))
+        if (market.Search(item.ItemId, item.Name, now))
         {
-            Say($"Checking live Market Board listings for {item.Name}.");
-            SetPhase(Phase.WaitMarket, 20);
+            Say($"Searching the Market Board for {item.Name} (item {item.ItemId}).");
+            SetPhase(Phase.WaitMarket, 30);
             return;
         }
         if (now >= deadline) MarketLineFailed($"Could not request listings for {item.Name}.");
@@ -993,7 +1020,8 @@ internal sealed class Trainer(
         if (pending?.Material is not { } item) { RejectVendor("Market target lost."); return; }
         if (!market.ResultsReady(now))
         {
-            if (now >= deadline) MarketLineFailed($"No verified live listing response for {item.Name}.");
+            status = market.SearchStatus;
+            if (now >= deadline) MarketLineFailed($"Market Board search for {item.Name} timed out: {market.SearchStatus}");
             return;
         }
         int have = data.Count(item.ItemId);
@@ -1233,3 +1261,4 @@ internal sealed class Trainer(
             Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray(), materialReport, gearCondition, repairEnabled, data.CurrentJob, menu.ReadyForJob(GameData.BlacksmithJob), shoppingVisit?.Route.Offer.NpcName ?? "", purchaseBatch.Count, shoppingVisit?.Targets.Count ?? 0, marketSpent);
     }
 }
+

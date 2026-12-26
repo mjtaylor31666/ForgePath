@@ -1,6 +1,6 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
-    <Version>0.3.3.0</Version>
+    <Version>0.3.4.0</Version>
     <AssemblyName>ForgePath</AssemblyName>
     <RootNamespace>ForgePath</RootNamespace>
     <Author>ForgePath Contributors</Author>
@@ -14,3 +14,4 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
 </Project>
+

@@ -256,4 +256,19 @@ Check(MarketSelection.Choose([M(10,6,10,3)],10,5,0,100,100).Count == 0 &&
     "Maximum market stack overage is configurable");
 Check(MarketSelection.Choose([M(10,2,10,1), M(10,2,10,1)],10,4,0,100,100).Count == 0,
     "A single listing cannot be counted twice");
+var boardOpen = new MarketHandoff();
+boardOpen.Begin(t);
+Check(!MarketHandoff.Near(3.5f, MarketHandoff.ArrivalDistance), "Targeted Market Board at 3.5 yalms is too far to open");
+Check(MarketHandoff.PathTolerance < MarketHandoff.RetryDistance && MarketHandoff.Near(2.4f, MarketHandoff.ArrivalDistance), "Market path ends inside interaction distance");
+Check(boardOpen.Next(t, false, false, false, false) == MarketOpenAction.Approach, "Approach board before interacting");
+Check(boardOpen.Next(t, false, false, true, true) == MarketOpenAction.Wait, "Do not open board while busy or moving");
+Check(boardOpen.Next(t, false, false, false, true) == MarketOpenAction.Interact && boardOpen.Attempts == 1, "First verified board interaction");
+Check(boardOpen.Next(t.AddSeconds(1), false, false, false, true) == MarketOpenAction.Wait, "Allow game interaction to settle rather than spam");
+Check(boardOpen.Distance == MarketHandoff.RetryDistance && boardOpen.Next(t.AddSeconds(3), false, false, false, false) == MarketOpenAction.Approach, "Failed board opening triggers closer ground approach");
+Check(boardOpen.Next(t.AddSeconds(4), false, true, false, true) == MarketOpenAction.Wait, "Visible loading board is never clicked again");
+Check(boardOpen.Next(t.AddSeconds(5), true, true, true, true) == MarketOpenAction.Ready, "Ready board advances to item search despite occupied event state");
+Check(boardOpen.Next(t.AddSeconds(6), false, false, false, true) == MarketOpenAction.Interact && boardOpen.Next(t.AddSeconds(9), false, false, false, true) == MarketOpenAction.Interact && boardOpen.Next(t.AddSeconds(12), false, false, false, true) == MarketOpenAction.TimedOut, "Bound board opening attempts to three");
+Check(MarketHandoff.MatchRow([10u, 11u, 12u],3,11)==1 && MarketHandoff.MatchRow([10u,12u],2,11)==-1, "Choose exact item ID, not similar name");
+Check(MarketHandoff.MatchRow([10u,11u],3,11)==-1 && MarketHandoff.MatchRow([11u,11u],2,11)==-1, "Reject stale mismatched and ambiguous market rows");
 Console.WriteLine($"{checks} planner, crafting-handoff and material-export checks passed.");
+

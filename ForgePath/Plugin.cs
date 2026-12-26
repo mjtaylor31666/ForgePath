@@ -47,7 +47,7 @@ public sealed class Plugin : IDalamudPlugin
         }
         var game = new GameData(Data, Player);
         var vendor = new Vendor(game, Config, Client, Objects, Targets, GameGui);
-        market = new MarketBoard(MarketEvents, vendor);
+        market = new MarketBoard(MarketEvents, vendor, GameGui);
         trainer = new Trainer(game, new Integrations(PluginInterface),
             vendor, market, new CraftingMenu(GameGui),
             Config, Player, Client, Objects, Condition, Commands, Log);
@@ -124,3 +124,4 @@ public sealed class Plugin : IDalamudPlugin
         Commands.RemoveHandler("/forgepath");
     }
 }
+

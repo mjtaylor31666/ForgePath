@@ -270,5 +270,23 @@ Check(boardOpen.Next(t.AddSeconds(5), true, true, true, true) == MarketOpenActio
 Check(boardOpen.Next(t.AddSeconds(6), false, false, false, true) == MarketOpenAction.Interact && boardOpen.Next(t.AddSeconds(9), false, false, false, true) == MarketOpenAction.Interact && boardOpen.Next(t.AddSeconds(12), false, false, false, true) == MarketOpenAction.TimedOut, "Bound board opening attempts to three");
 Check(MarketHandoff.MatchRow([10u, 11u, 12u],3,11)==1 && MarketHandoff.MatchRow([10u,12u],2,11)==-1, "Choose exact item ID, not similar name");
 Check(MarketHandoff.MatchRow([10u,11u],3,11)==-1 && MarketHandoff.MatchRow([11u,11u],2,11)==-1, "Reject stale mismatched and ambiguous market rows");
+var query = new MarketQueryFlow();
+query.Begin(t);
+Check(query.Next(t, true, true, false, false, false) == MarketQueryAction.Wait, "Allow search input to settle before submission");
+Check(query.Next(t.AddSeconds(1), true, true, false, false, false) == MarketQueryAction.SubmitName, "Submit market name from an open empty board without relying on native busy flags");
+Check(query.Next(t.AddSeconds(2), true, true, true, false, false) == MarketQueryAction.SelectExactRow, "Select exact rendered row after visible search");
+Check(query.Next(t.AddSeconds(3), true, true, false, true, false) == MarketQueryAction.Wait, "Wait for fresh offers to settle");
+Check(query.Next(t.AddSeconds(4), true, true, false, true, true) == MarketQueryAction.ReadOffers, "Fresh exact listings allow purchase even without a native flag transition");
+Check(query.Next(t.AddSeconds(10), false, true, true, true, true) == MarketQueryAction.Wait, "Closed board cannot produce a market purchase");
+query.Begin(t);
+Check(query.Next(t.AddSeconds(5), true, false, false, false, false) == MarketQueryAction.RequestExactItem, "Unresponsive text field falls back to exact item request");
+Check(query.Next(t.AddSeconds(12), true, true, true, false, false) == MarketQueryAction.Wait, "Never spam repeated listing requests");
+Check(query.Next(t.AddSeconds(13), true, false, false, true, true) == MarketQueryAction.ReadOffers, "Exact item fallback still requires fresh offers");
+query.Begin(t);
+Check(query.Next(t.AddSeconds(1), true, true, false, false, false) == MarketQueryAction.SubmitName && query.Next(t.AddSeconds(5), true, true, false, false, false) == MarketQueryAction.RequestExactItem, "Name search with no exact match invokes one exact fallback");
+query.Begin(t);
+query.Next(t.AddSeconds(1), true, true, false, false, false);
+query.Next(t.AddSeconds(2), true, true, true, false, false);
+Check(query.Next(t.AddSeconds(8), true, false, false, false, false) == MarketQueryAction.Wait && query.Next(t.AddSeconds(9), true, false, false, false, false) == MarketQueryAction.RequestExactItem, "Unanswered row selection gets one delayed exact fallback");
 Console.WriteLine($"{checks} planner, crafting-handoff and material-export checks passed.");
 

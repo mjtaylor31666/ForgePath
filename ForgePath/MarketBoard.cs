@@ -17,12 +17,13 @@ internal unsafe sealed class MarketBoard : IDisposable
     private readonly IGameGui gui;
     private readonly object sync = new();
     private uint itemId, requestedQuantity;
-    private bool gotOfferings, gotPurchase, sawWaiting, selectedMatch, retriedText;
+    private bool gotOfferings, gotPurchase, selectedMatch;
+    private DateTime lastOffering;
+    private string searchStatusDetail = "";
     private string searchName = "";
     public string SearchStatus { get; private set; } = "Waiting to search.";
     private readonly HashSet<ulong> freshListings = [];
     private nint proxyAddress;
-    private DateTime searchStarted;
 
     public MarketBoard(IMarketBoard events, Vendor vendor, IGameGui gui)
     {
@@ -38,6 +39,7 @@ internal unsafe sealed class MarketBoard : IDisposable
             if (!selectedMatch || itemId == 0 || result.ItemListings.Count == 0 ||
                 result.ItemListings.Any(x => x.ItemId != itemId)) return;
             gotOfferings = true;
+            lastOffering = DateTime.UtcNow;
             foreach (var listing in result.ItemListings) freshListings.Add(listing.ListingId);
         }
     }
@@ -48,13 +50,14 @@ internal unsafe sealed class MarketBoard : IDisposable
                 gotPurchase = true;
     }
 
+    private readonly MarketQueryFlow query = new();
     private InfoProxyItemSearch* Proxy()
     {
         if (!vendor.MarketReady) return null;
-        var agent = AgentItemSearch.Instance();
-        return agent == null ? null : agent->InfoProxyItemSearch;
+        var info = InfoModule.Instance();
+        return info == null ? null : (InfoProxyItemSearch*)info->GetInfoProxyById(InfoProxyId.ItemSearch);
     }
-    public bool Ready => Proxy() != null;
+    public bool Ready => vendor.MarketReady;
     public bool Confirmed { get { lock (sync) return gotPurchase; } }
 
     private AddonItemSearch* SearchAddon()
@@ -65,97 +68,154 @@ internal unsafe sealed class MarketBoard : IDisposable
 
     public bool Search(uint item, string name, DateTime now)
     {
+        if (!vendor.MarketReady) { SearchStatus = "Waiting for the owned Market Board interface."; return false; }
+        if (item == 0 || string.IsNullOrWhiteSpace(name)) { SearchStatus = "Invalid market material ID or name."; return false; }
+        if (vendor.MarketResultReady) { vendor.CloseMarketResults(); SearchStatus = "Closing the prior listing window."; return false; }
         var proxy = Proxy();
-        if (proxy == null || proxy->WaitingForListings || item == 0 || string.IsNullOrWhiteSpace(name)) return false;
-        // The next name search must start in the main board, not behind a prior
-        // result overlay. Closing a verified result never submits a purchase.
-        if (vendor.MarketResultReady) { vendor.CloseMarketResults(); return false; }
+        if (proxy == null) { SearchStatus = "Market Board info proxy not available yet."; return false; }
         var addon = SearchAddon();
-        var agent = AgentItemSearch.Instance();
-        if (addon == null || addon->SearchTextInput == null || agent == null || agent->IsItemPushPending || agent->IsPartialSearching) return false;
+        if (addon == null) { SearchStatus = "Waiting for the Market Board main search window."; return false; }
+        // WaitingForListings and IsPartialSearching can already be set when
+        // an empty board first opens. They are diagnostics, not a readiness gate.
         Reset();
         lock (sync) itemId = item;
         searchName = name;
         proxyAddress = (nint)proxy;
-        searchStarted = now;
-        if (addon->Mode != AddonItemSearch.SearchMode.Normal) addon->SetModeFilter(AddonItemSearch.SearchMode.Normal, 0);
-        addon->SearchTextInput->SetText(name);
-        addon->RunSearch(true);
-        SearchStatus = $"Searching for {name} in the Market Board window.";
+        query.Begin(now);
+        searchStatusDetail = "";
+        SetSearchText(addon, name);
+        SearchStatus = $"Entering {name} (item {item}) in Market Board search.";
         return true;
     }
 
-    private static bool SubmitText(AddonItemSearch* addon, string name)
+    private static bool SetSearchText(AddonItemSearch* addon, string name)
     {
-        // Some client states require the text input's own change/enter events.
-        // Use the installed component's typed callback, not guessed callback IDs.
+        if (addon->Mode != AddonItemSearch.SearchMode.Normal) addon->SetModeFilter(AddonItemSearch.SearchMode.Normal, 0);
         var input = addon->SearchTextInput;
         if (input == null) return false;
         var b = &input->AtkComponentInputBase;
-        if (b->Callback == null || b->OwnerAddon != &addon->AtkUnitBase) return false;
+        var owner = b->AtkComponentBase.OwnerNode;
+        var collision = b->CollisionNode;
+        var node = collision != null ? &collision->AtkResNode : owner != null ? &owner->AtkResNode : null;
+        if (node != null)
+        {
+            addon->AtkUnitBase.Focus();
+            addon->AtkUnitBase.SetFocusNode(node, true);
+            addon->AtkUnitBase.SetComponentFocusNode(&b->AtkComponentBase);
+            var stage = AtkStage.Instance();
+            if (stage != null && stage->AtkInputManager != null)
+                stage->AtkInputManager->SetFocus(node, &addon->AtkUnitBase, 0);
+        }
         input->SetText(name);
         b->SelectionStart = b->SelectionEnd = b->CursorPos = name.Length;
-        if (!b->RawString.StringPtr.HasValue || !b->EvaluatedString.StringPtr.HasValue) return false;
-        b->Callback(&addon->AtkUnitBase, InputCallbackType.TextChanged, b->RawString.StringPtr, b->EvaluatedString.StringPtr, b->CallbackEventKind);
-        b->Callback(&addon->AtkUnitBase, InputCallbackType.Enter, b->RawString.StringPtr, b->EvaluatedString.StringPtr, b->CallbackEventKind);
+        // Mirror the widget's value to the documented search strings. Some
+        // client modes read these during RunSearch rather than the widget.
+        addon->SearchText.SetString(name);
+        addon->SearchText2.SetString(name);
+        if (b->Callback != null && b->OwnerAddon == &addon->AtkUnitBase &&
+            b->RawString.StringPtr.HasValue && b->EvaluatedString.StringPtr.HasValue)
+            b->Callback(&addon->AtkUnitBase, InputCallbackType.TextChanged, b->RawString.StringPtr, b->EvaluatedString.StringPtr, b->CallbackEventKind);
         return true;
     }
 
-    private void SelectMatch(DateTime now, InfoProxyItemSearch* proxy)
+    private int FindExactRow(AddonItemSearch* addon, AgentItemSearch* agent)
     {
-        var addon = SearchAddon();
-        var agent = AgentItemSearch.Instance();
-        if (addon == null || agent == null || addon->ResultsList == null || agent->IsItemPushPending || agent->IsPartialSearching ||
-            now - searchStarted < TimeSpan.FromMilliseconds(900)) return;
+        if (addon == null || agent == null || addon->ResultsList == null) return -1;
         var list = addon->ResultsList;
         int count = list->GetItemCount();
+        if (count is < 1 or > 100) return -1;
         int index = -1;
-        // Check the live agent's rendered page mapping first, then the full
-        // name-match buffer when its length exactly equals the rendered list.
-        if (agent->ListingPageLoaded && agent->ListingPageItemCount == count && count is > 0 and <= 100)
+        if (agent->ListingPageLoaded && agent->ListingPageItemCount == count)
         {
             Span<uint> ids = stackalloc uint[count];
             for (int i = 0; i < count; i++) ids[i] = agent->ListingPageItems[i].ItemId;
             index = MarketHandoff.MatchRow(ids, count, itemId);
         }
-        if (index < 0 && agent->ItemBuffer != null && agent->ItemCount == count && count is > 0 and <= 100)
+        if (index < 0 && agent->ItemBuffer != null && agent->ItemCount == count)
             index = MarketHandoff.MatchRow(new ReadOnlySpan<uint>(agent->ItemBuffer, count), count, itemId);
-        if (index >= 0 && !proxy->WaitingForListings && (list->IsItemInteractionEnabled || list->IsItemClickEnabled) && !list->GetItemDisabledState(index))
-        {
-            // Arm the freshness check before the UI selection can send a query.
-            lock (sync) { selectedMatch = true; gotOfferings = false; freshListings.Clear(); }
-            searchStarted = now;
-            SearchStatus = $"Selected {searchName} (item {itemId}); waiting for live listings.";
-            list->SelectItem(index, true);
-            list->DispatchItemEvent(index, AtkEventType.ListItemClick);
-            sawWaiting = proxy->WaitingForListings;
-            return;
-        }
-        if (!retriedText && now - searchStarted >= TimeSpan.FromSeconds(3))
-        {
-            retriedText = true;
-            bool submitted = SubmitText(addon, searchName);
-            SearchStatus = submitted ? $"Resubmitted search for {searchName}. Waiting for exact match."
-                : $"No exact item match rendered for {searchName} (item {itemId}).";
-        }
+        return index >= 0 && (list->IsItemInteractionEnabled || list->IsItemClickEnabled) && !list->GetItemDisabledState(index) ? index : -1;
+    }
+
+    private void ArmQuery()
+    {
+        lock (sync) { selectedMatch = true; gotOfferings = false; freshListings.Clear(); lastOffering = DateTime.MinValue; }
+    }
+
+    private void RequestExact(InfoProxyItemSearch* proxy)
+    {
+        // The normal client request is a bounded fallback from a verified board.
+        // Do not modify waiting flags or fabricate packets. The fresh server
+        // offering event and exact listing IDs remain mandatory for purchases.
+        ArmQuery();
+        proxy->ClearListData();
+        proxy->SearchItemId = itemId;
+        var accepted = proxy->RequestData();
+        SearchStatus = accepted ? $"Requesting exact item {searchName} (#{itemId}) from the Market Board."
+            : $"Game declined the exact listing request for {searchName} (#{itemId}).";
+        searchStatusDetail = SearchStatus;
     }
 
     public bool ResultsReady(DateTime now)
     {
         var proxy = Proxy();
-        if (proxy == null || (nint)proxy != proxyAddress || itemId == 0) return false;
-        if (!selectedMatch) { SelectMatch(now, proxy); return false; }
-        var agent = AgentItemSearch.Instance();
-        if (agent == null || proxy->SearchItemId != itemId || agent->ResultItemId != itemId || !vendor.MarketResultReady)
-        { SearchStatus = $"Waiting for the verified listing window for {searchName} (item {itemId})."; return false; }
-        sawWaiting |= proxy->WaitingForListings;
-        if (proxy->WaitingForListings || now - searchStarted < TimeSpan.FromMilliseconds(700)) return false;
+        if (proxy == null || (nint)proxy != proxyAddress || itemId == 0)
+        { SearchStatus = "Market Board interface or listing proxy no longer verified."; return false; }
+        bool fresh, quiet;
         lock (sync)
         {
-            bool ready = gotOfferings || (sawWaiting && proxy->ListingCount == 0);
-            if (!ready) SearchStatus = $"Waiting for a fresh server response for {searchName}.";
-            return ready;
+            fresh = gotOfferings && proxy->SearchItemId == itemId;
+            quiet = fresh && now - lastOffering >= TimeSpan.FromMilliseconds(900);
         }
+        var addon = SearchAddon();
+        var agent = AgentItemSearch.Instance();
+        int index = FindExactRow(addon, agent);
+        var action = query.Next(now, vendor.MarketReady, addon != null && addon->SearchTextInput != null,
+            index >= 0, fresh, quiet);
+        switch (action)
+        {
+            case MarketQueryAction.SubmitName:
+                if (addon == null) break;
+                // SetText/change and submit occur on separate ticks so the client
+                // has a chance to process the text and enable the Search button.
+                addon->RunSearch(false);
+                SearchStatus = $"Submitted Market Board search for {searchName} (#{itemId}).";
+                searchStatusDetail = SearchStatus;
+                break;
+            case MarketQueryAction.SelectExactRow:
+                if (addon == null || addon->ResultsList == null || index < 0) break;
+                ArmQuery();
+                addon->ResultsList->SelectItem(index, false);
+                addon->ResultsList->DispatchItemEvent(index, AtkEventType.ListItemClick);
+                SearchStatus = $"Selected {searchName} (#{itemId}); waiting for fresh listings.";
+                searchStatusDetail = SearchStatus;
+                break;
+            case MarketQueryAction.RequestExactItem:
+                RequestExact(proxy);
+                break;
+            case MarketQueryAction.ReadOffers:
+                // An actual fresh listing packet, not an unreliable native flag,
+                // proves the request completed. Reject mixed/stale native rows.
+                if (proxy->ListingCount is > 0 and <= 100)
+                {
+                    lock (sync)
+                    {
+                        bool anyFresh = false;
+                        for (int i = 0; i < proxy->ListingCount; i++)
+                        {
+                            var row = proxy->Listings[i];
+                            if (row.ItemId != itemId) { SearchStatus = "Waiting for the exact server listings to populate the client."; return false; }
+                            anyFresh |= freshListings.Contains(row.ListingId);
+                        }
+                        if (!anyFresh) { SearchStatus = "Waiting for server-confirmed listings to populate the client."; return false; }
+                    }
+                    SearchStatus = $"Verified live listings for {searchName} ({proxy->ListingCount} client rows).";
+                    return true;
+                }
+                break;
+        }
+        if (action == MarketQueryAction.Wait && !fresh)
+            SearchStatus = $"{(string.IsNullOrEmpty(searchStatusDetail) ? $"Searching for {searchName}." : searchStatusDetail)} (waiting={proxy->WaitingForListings}, rows={proxy->ListingCount}, request={proxy->CurrentRequestId})";
+        return false;
     }
 
     private static MarketOffer? Read(MarketBoardListing listing, uint expectedItem)
@@ -185,7 +245,7 @@ internal unsafe sealed class MarketBoard : IDisposable
             offer.Quantity > shortage + Math.Clamp(maxExtra, 0, 99) || offer.Cost > budget ||
             offer.Cost > (long)maxUnitPrice * offer.Quantity) return false;
         var proxy = Proxy();
-        if (proxy == null || proxy->ListingCount > 100 || proxy->WaitingForListings) return false;
+        if (proxy == null || proxy->ListingCount > 100 || proxy->SearchItemId != itemId) return false;
         lock (sync)
         {
             if (!freshListings.Contains(offer.ListingId) || requestedQuantity != 0) return false;
@@ -213,10 +273,10 @@ internal unsafe sealed class MarketBoard : IDisposable
     {
         lock (sync)
         {
-            itemId = requestedQuantity = 0; gotOfferings = gotPurchase = sawWaiting = selectedMatch = retriedText = false; freshListings.Clear();
+            itemId = requestedQuantity = 0; gotOfferings = gotPurchase = selectedMatch = false; freshListings.Clear(); lastOffering = DateTime.MinValue;
         }
         proxyAddress = 0;
-        searchName = ""; SearchStatus = "Waiting to search.";
+        searchName = ""; searchStatusDetail = ""; SearchStatus = "Waiting to search.";
     }
 
     public void Dispose()

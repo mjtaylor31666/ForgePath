@@ -1004,7 +1004,7 @@ internal sealed class Trainer(
         if (!NextPurchase()) { FinishShoppingVisit(); return; }
         if (!config.AutoMarket || MarketBudget <= 0) { RejectVendor("Market buying disabled or budget exhausted."); return; }
         if (pending?.Material is not { } item) { RejectVendor("Market target lost."); return; }
-        if (!market.Ready) { if (now >= deadline) RejectVendor("Market Board closed."); return; }
+        if (!market.Ready) { status = "Waiting for the verified Market Board window."; if (now >= deadline) RejectVendor("Market Board closed or ownership lost."); return; }
         if (marketLine != item.ItemId) { marketLine = item.ItemId; marketExtraUsed = 0; }
         if (market.Search(item.ItemId, item.Name, now))
         {
@@ -1012,7 +1012,8 @@ internal sealed class Trainer(
             SetPhase(Phase.WaitMarket, 30);
             return;
         }
-        if (now >= deadline) MarketLineFailed($"Could not request listings for {item.Name}.");
+        if (status != market.SearchStatus) Say(market.SearchStatus);
+        if (now >= deadline) MarketLineFailed($"Could not start market search for {item.Name}: {market.SearchStatus}");
     }
 
     private void WaitMarket(DateTime now)
@@ -1020,7 +1021,7 @@ internal sealed class Trainer(
         if (pending?.Material is not { } item) { RejectVendor("Market target lost."); return; }
         if (!market.ResultsReady(now))
         {
-            status = market.SearchStatus;
+            if (status != market.SearchStatus) Say(market.SearchStatus);
             if (now >= deadline) MarketLineFailed($"Market Board search for {item.Name} timed out: {market.SearchStatus}");
             return;
         }

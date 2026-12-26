@@ -99,3 +99,8 @@
 - Stand just outside normal interaction range. Verify it closes in on foot, waits between attempts, and pauses after three unsuccessful opens. An already visible but loading board must not be interacted with again.
 - Observe the item name search, exact row selection, matching listing window and verified purchase (use a small gil budget and inexpensive material). Check a second material in the same visit. Verify unrelated/ambiguous/old search rows cannot produce a purchase.
 - Verify limits still reject overpriced or oversized listings; uncertain purchases must never retry automatically.
+
+## v0.3.5 empty search regression
+- Open a fresh Item Search window with Partial Match checked and no search terms. Force a missing market-only material and confirm the name appears, the real search submits, and the exact ID is selected.
+- Verify stale WaitingForListings / IsPartialSearching flags do not prevent starting a search; if the name search fails, it must fall back once to a native item-ID request while the board remains open.
+- Verify no purchase is submitted on a prior item, cached listing, closed board or missing server receipt. Confirm a successful purchase only after a server response and inventory increase.

@@ -209,3 +209,8 @@ See [TESTING.md](TESTING.md) for the planned verification sequence.
 - Board approaches stop within 2.6 yalms rather than the NPC's 4-yalm range; vnavmesh uses a tighter approach tolerance. Failed interaction causes a closer on-foot approach and up to three spaced opening attempts. The actual board must be ready before acquisition advances.
 - The trainer now populates the real Market Board search field, waits for the rendered matches, selects the exact item ID, and waits for the matching live listing window and fresh server response. It closes its previous listing window before the next search.
 - Activity shows opening attempts, range and search status. Spending limits and the single-purchase/confirmation guard are unchanged. If the client refuses to open the board, the trainer pauses with a diagnostic instead of silently skipping the material.
+
+### v0.3.5 empty Market Board search fix
+- Start the search as soon as the owned Market Board interface and registered native listing proxy are available, regardless of stale native search/wait flags. Populate and submit the real text field in separate game ticks.
+- If the exact item row never appears or its listing request receives no response, submit one bounded exact-ID listing request using the already-open board. Require matching fresh server listing IDs and a settled response before buying; do not retry uncertain purchases.
+- Activity reports the actual material name and item ID, query strategy, server request status, and listing readiness. The same gil and stack limits apply.

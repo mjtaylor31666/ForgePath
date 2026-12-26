@@ -156,4 +156,38 @@ using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.C
         root.GetProperty("Quantities").GetProperty("11").GetInt32() == 1 &&
         !root.GetProperty("Enabled").GetBoolean(), "GBR clipboard has exact targets and imports disabled for review");
 }
+// Test whole-recipe shopping against the same expanded material reports used by Trainer.
+var shopReport = Report(parent, [parent, ingot], new() { [12] = 1 }, [12], []);
+Check(shopReport.VendorTargets.Single().Target == 5 && shopReport.VendorTargets.Single().Missing == 4,
+    "Shopping report combines directly needed and subcraft ingredients");
+var multiShopReport = Report(blade, [blade, ingot], new() { [12] = 1 }, [11,12], []);
+var shopTargets = multiShopReport.VendorTargets;
+var sharedOther = nearby with { Offer = nearby.Offer with { ItemId = 11, Price = 5 } };
+var cheaperOther = sharedOther with { Offer = sharedOther.Offer with { NpcId = 19, Price = 1 } };
+var shopStock = new Dictionary<uint,int> { [12] = 1 };
+var visit = ShopSelection.ChooseVisit(shopTargets, [nearby, sharedOther, cheaperOther], 200, 100, id => shopStock.GetValueOrDefault(id));
+Check(visit?.Route.Offer.NpcId == 100 && visit.Targets.Count == 2, "Prefer a shared shop over a cheaper separate vendor");
+Check(visit?.Targets.Single(t => t.ItemId == 12).Missing == 5 && visit.EstimatedCost == 105,
+    "Buy the complete root and subcraft shortage without double-counting stock");
+var remoteOther = remote with { Offer = remote.Offer with { ItemId = 11, Price = 4 } };
+visit = ShopSelection.ChooseVisit(shopTargets, [nearby, remote,remoteOther], 104, 100, id => shopStock.GetValueOrDefault(id));
+Check(visit?.Route.Offer.NpcId == 101 && visit.Targets.Count == 2 && visit.EstimatedCost == 104,
+    "Shared remote shop saves a second visit and counts teleport fare only once");
+visit = ShopSelection.ChooseVisit(shopTargets, [remote,remoteOther], 103, 100, id => shopStock.GetValueOrDefault(id));
+Check(visit?.Targets.Count == 1 && visit.EstimatedCost <= 103, "Combined visit cannot exceed the session budget including travel");
+Check(ShopSelection.ChooseVisit(shopTargets, [remote,remoteOther], 53, 100, id => shopStock.GetValueOrDefault(id)) == null,
+    "No shop visit when travel and even one full material line are unaffordable");
+var differentMenu = sharedOther with { Offer = sharedOther.Offer with { ShopId = 262145 } };
+Check(ShopSelection.ChooseVisit(shopTargets, [nearby,differentMenu], 200, 100, id => shopStock.GetValueOrDefault(id))?.Targets.Count == 1,
+    "Do not combine distinct shop menus at the same NPC");
+Check(ShopSelection.ChooseVisit(shopTargets, [nearby,sharedOther], 200, 10, id => shopStock.GetValueOrDefault(id))?.Targets.Single().ItemId == 11,
+    "Unit price limit applies to every line");
+shopStock[12] = 6;
+Check(ShopSelection.ChooseVisit(shopTargets, [nearby,sharedOther], 200, 100, id => shopStock.GetValueOrDefault(id))?.Targets.Single().ItemId == 11,
+    "Recheck live stock instead of rebuying a material acquired since planning");
+Check(ShopSelection.ChooseVisit([..shopTargets, ..shopTargets], [nearby,sharedOther,sharedOther], 200, 100, _ => 0)?.Targets.Count == 2,
+    "Duplicate material requests and shop offers produce one line per item ID");
+shopStock[11] = 1;
+Check(ShopSelection.ChooseVisit(shopTargets, [nearby,sharedOther], 200, 100, id => shopStock.GetValueOrDefault(id)) == null,
+    "No shop trip when all recipe targets are already satisfied");
 Console.WriteLine($"{checks} planner, crafting-handoff and material-export checks passed.");

@@ -136,6 +136,12 @@ internal sealed class MainWindow : Window
         ImGui.TextDisabled(v.Phase);
         ImGui.Text($"Current recipe: {v.Current}");
         ImGui.TextWrapped(v.Status);
+        if (v.ShoppingTotal > 0)
+        {
+            ImGui.TextColored(accent, $"Shopping • {v.ShoppingVendor}");
+            ImGui.ProgressBar((float)(v.ShoppingTotal - v.ShoppingRemaining) / v.ShoppingTotal,
+                new Vector2(-1, 0), $"{v.ShoppingRemaining} / {v.ShoppingTotal} material types remaining");
+        }
         if (v.Materials is { Targets.Count: > 0 } materials)
         {
             ImGui.TextColored(warn, $"{materials.Targets.Count} missing material type(s) • {materials.Recipe.Name}");
@@ -377,6 +383,7 @@ internal sealed class MainWindow : Window
 
         ImGui.Spacing(); ImGui.Separator(); ImGui.Text("Materials");
         changed |= Check("Buy missing materials from NPC gil shops", c.AutoBuy, x => c.AutoBuy = x);
+        changed |= Check("Buy all missing materials per recipe in grouped shop visits", c.BatchPurchases, x => c.BatchPurchases = x);
         int budget = c.GilBudget, price = c.MaxUnitPrice;
         ImGui.SetNextItemWidth(125);
         if (ImGui.InputInt("Session shop & teleport budget (gil)", ref budget))
@@ -392,7 +399,7 @@ internal sealed class MainWindow : Window
             if (ImGui.InputInt("Maximum shop teleport fee", ref maxFee))
             { c.MaxShopTeleportFee = Math.Clamp(maxFee, 0, 10000); changed = true; }
         }
-        ImGui.TextWrapped("Nearest reachable gil shops are checked before gathering. Shop teleports count toward the session budget.");
+        ImGui.TextWrapped("Grouped shopping favors vendors carrying the most needed ingredients. Each purchase is verified; shop teleports count toward the session budget.");
         changed |= Check("Gather missing raw materials with GatherBuddy Reborn", c.AutoGather, x => c.AutoGather = x);
         changed |= Check("Batch missing gatherable materials into one list", c.BatchGathering, x => c.BatchGathering = x);
         changed |= Check("Automatically craft missing materials with other crafting jobs", c.AllowOtherCrafts, x => c.AllowOtherCrafts = x);

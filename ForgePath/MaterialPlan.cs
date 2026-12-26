@@ -22,6 +22,8 @@ public sealed record MaterialReport(RecipeInfo Recipe, IReadOnlyList<MaterialTar
         SkipIfEnough = false, IsPremade = false
     });
 
+    public IReadOnlyList<MaterialTarget> VendorTargets => Targets.Where(t => t.Source == MaterialSource.Vendor).ToArray();
+
     public IReadOnlyList<MaterialTarget> GatherTargets => Targets.Where(t => t.Gatherable &&
         t.Source != MaterialSource.Vendor).ToArray();
 

@@ -37,7 +37,13 @@ internal unsafe sealed class Vendor(
     public ShopRoute? FindRoute(uint itemId, HashSet<(uint Item, uint Npc, uint Shop, uint Zone)> rejected,
         IReadOnlyList<ShopTeleport> teleports, bool lifestream, long budget)
     {
-        if (budget <= 0 || !config.AutoBuy || objects.LocalPlayer is not { } player) return null;
+        return ShopSelection.Choose(FindRoutes(itemId, rejected, teleports, lifestream, budget), budget, config.MaxUnitPrice);
+    }
+
+    public IReadOnlyList<ShopRoute> FindRoutes(uint itemId, HashSet<(uint Item, uint Npc, uint Shop, uint Zone)> rejected,
+        IReadOnlyList<ShopTeleport> teleports, bool lifestream, long budget)
+    {
+        if (budget <= 0 || !config.AutoBuy || objects.LocalPlayer is not { } player) return [];
         var currentZone = (uint)client.TerritoryType;
         var routes = new List<ShopRoute>();
         var offers = data.Shops.Offers(itemId);
@@ -75,7 +81,7 @@ internal unsafe sealed class Vendor(
                 routes.Add(new(offer, null, zone == currentZone ? Vector3.Distance(player.Position, position.Value) : float.MaxValue, zone != currentZone));
             }
         }
-        return ShopSelection.Choose(routes, budget, config.MaxUnitPrice);
+        return routes;
     }
     public void Select(ShopRoute route) { Close(); Route = route; }
     public void ClearRoute() { Close(); Route = null; }
@@ -157,6 +163,14 @@ internal unsafe sealed class Vendor(
     }
 
     public bool Ready => Handler() != null;
+    public bool TransactionPending
+    {
+        get
+        {
+            var h = Handler();
+            return h != null && (h->WaitingForTransactionToFinish || h->StartingBuy);
+        }
+    }
 
     /// <summary>Buy the exact live-visible item ID only. No market board, no buyback, no speculative callbacks.</summary>
     public BuyResult Buy(uint itemId, int count, long remainingBudget, int maxUnitPrice, uint gil)
@@ -176,7 +190,7 @@ internal unsafe sealed class Vendor(
                 return new(false, false, 0, "Purchase exceeds session budget, unit price limit or available gil.");
             h->BuyItemIndex = real;
             h->ExecuteBuy(amount);
-            return new(true, false, cost, $"Requested {amount} units for {cost} gil.");
+            return new(true, false, cost, $"Requested {amount} units for {cost} gil.", Quantity: amount);
         }
         return new(false, false, 0, "Item is not sold in the currently visible gil shop.", true);
     }
@@ -198,4 +212,4 @@ internal unsafe sealed class Vendor(
         openedHandler = 0;
     }
 }
-internal sealed record BuyResult(bool Submitted, bool Pending, long Cost, string Message, bool NotSold = false);
+internal sealed record BuyResult(bool Submitted, bool Pending, long Cost, string Message, bool NotSold = false, int Quantity = 0);

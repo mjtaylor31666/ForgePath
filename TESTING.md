@@ -46,3 +46,20 @@
 - With the first-time level band completed and XP fallback on, verify a material-recovery repeat can continue rather than silently exiting. Test lower-level obtainable repeat and repeat cap.
 - Pick a missing ingredient sold by a normal gil NPC other than Smydhaemr. Test a direct shop and a shop with exactly one matching named menu option. Check live confirmed price, exact item and deficit, and no purchases in exchanges or unrelated shops.
 - Test an attuned remote shop with teleport enabled, no attunement, price over cap, route failure, incorrect or closed shop, and exhausted budget. Verify the trainer tries another safe shop or gathering/crafting and never buys from an unverified handler.
+
+
+## v0.3.1 grouped vendor visits
+
+- Select an unfinished recipe requiring two materials sold by the same reachable
+  gil shop. Include one material also used by a required subcraft. Confirm the
+  calculated targets account for stock and the full dependency tree. Start and
+  verify one shop interaction, sequential purchases of both remaining quantities,
+  and no shop closure until the visit ends.
+- Try ingredients sold in different shops or shop menus: complete each visit before
+  routing to the next. Verify travel fees, unit-price limits and session budget.
+- With an already-satisfied line, verify it is skipped; for a split quantity,
+  verify the same line remains active until the target is reached.
+- Interrupt a transaction or close the shop while buying: the queue must not
+  submit another purchase without a verified shop and confirmed inventory.
+- Pause and resume after a purchase; verify remaining targets are rebuilt against
+  inventory, no previously obtained material is bought again, and crafting resumes.

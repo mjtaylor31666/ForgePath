@@ -7,7 +7,7 @@ internal enum Phase { Idle, Plan, SwitchForScan, OpenLog, PrepareCraft, LeaveMen
 internal sealed record RecipeStatus(RecipeInfo Recipe, bool Complete, bool Eligible, string? Blocked);
 internal sealed record TrainerView(int Level, bool LoggedIn, bool LogReady, int Total, int Completed,
     IReadOnlyList<RecipeStatus> Rows, bool Artisan, bool Nav, bool Gather, bool GatherCompatible,
-    bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History, MaterialReport? Materials = null, int GearCondition = -1, bool ArtisanRepairEnabled = false, uint CurrentJob = 0, bool BlacksmithNotebookReady = false);
+    bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History, MaterialReport? Materials = null, int GearCondition = -1, bool ArtisanRepairEnabled = false, uint CurrentJob = 0, bool BlacksmithNotebookReady = false, string ShoppingVendor = "", int ShoppingRemaining = 0, int ShoppingTotal = 0);
 
 internal sealed class Trainer(
     GameData data, Integrations ipc, Vendor vendor, CraftingMenu menu, Configuration config, IPlayerState player,
@@ -20,6 +20,9 @@ internal sealed class Trainer(
     private IReadOnlyList<ShopTeleport> shopTeleports = [];
     private DateTime nextTeleportScan;
     private bool nativeTravel;
+    private ShopVisit? shoppingVisit;
+    private readonly List<MaterialTarget> purchaseBatch = [];
+    private int purchaseExpected;
     private readonly HashSet<uint> failedGather = [];
     private readonly Dictionary<uint, int> gatherFailures = [];
     private readonly HashSet<uint> retriedCrafts = [];
@@ -204,6 +207,7 @@ internal sealed class Trainer(
         Try(vendor.Close, "supplier shop");
         ownsNav = ownsGather = ownsArtisan = ownsTravel = false;
         nativeTravel = false;
+        ResetShopping();
     }
     private void BlockRoot(string why, bool forceSkip = false)
     {
@@ -335,6 +339,7 @@ internal sealed class Trainer(
     private void Plan()
     {
         vendor.ClearRoute();
+        ResetShopping();
         RefreshShopRoutes();
         gearsets.Clear();
         if (needsBlacksmithScan || root == null)
@@ -407,13 +412,15 @@ internal sealed class Trainer(
         }
 
         pending = PlanNext(planner, root);
-        pendingMaterialReport = pending.Kind is StepKind.Gather or StepKind.Blocked ? BuildMaterials(root) : null;
+        pendingMaterialReport = config.AutoBuy && config.BatchPurchases || pending.Kind is StepKind.Gather or StepKind.Buy or StepKind.Blocked
+            ? BuildMaterials(root) : null;
         if (pending.Kind == StepKind.Blocked)
         {
             if (config.WaitForMissingMaterials && pendingMaterialReport is { Targets.Count: > 0 })
             { HoldForMaterials(pending.Message); return; }
             BlockRoot(pending.Message); return;
         }
+        PrepareShopping(planner);
         if (pending.Kind == StepKind.Craft && pending.Recipe is { } recipe && data.CurrentJob == recipe.Job)
         {
             SetPhase(Phase.PrepareCraft, 25);
@@ -442,15 +449,11 @@ internal sealed class Trainer(
                 SwitchJob(recipe.Job);
                 return;
             case StepKind.Buy:
-                if (pending.Material is { } material && data.Count(material.ItemId) >= pending.InventoryTarget)
-                { phase = Phase.Plan; return; }
-                if (pending.Material is not { } required) { BlockRoot("Purchase material lost."); return; }
-                shopRoutes.Clear();
-                var route = RouteFor(required.ItemId);
-                if (route == null) { phase = Phase.Plan; return; }
-                vendor.Select(route);
+                if (shoppingVisit == null) { phase = Phase.Plan; return; }
+                if (!NextPurchase()) { FinishShoppingVisit(); return; }
+                vendor.Select(shoppingVisit.Route);
                 SetPhase(Phase.Navigate, 110);
-                Say($"{pending.Message} Visiting {vendor.CurrentName}.");
+                Say($"Shopping for {root.Name}: {purchaseBatch.Count} material type(s) at {vendor.CurrentName}.");
                 return;
             case StepKind.Gather:
                 if (pending.Material is not { } gather) { BlockRoot("Gather target lost."); return; }
@@ -589,14 +592,87 @@ internal sealed class Trainer(
         }
     }
 
+    private void ResetShopping()
+    {
+        shoppingVisit = null;
+        purchaseBatch.Clear();
+        purchaseExpected = 0;
+    }
+
+    private void PrepareShopping(Planner planner)
+    {
+        if (root == null || pending == null || !VendorReachable) return;
+        ShopVisit? visit = null;
+        // Never front-load gil spending when the root has an unresolved manual
+        // dependency. If expansion disagrees with the concrete next buy, keep that
+        // safe concrete step instead of buying an unrelated alternative.
+        if (config.BatchPurchases && pendingMaterialReport is { } report &&
+            report.VendorTargets.Count > 0 && !report.Targets.Any(t => t.Source == MaterialSource.Manual) &&
+            (pending.Kind != StepKind.Buy || report.VendorTargets.Any(t => t.ItemId == pending.Material?.ItemId && t.Target >= pending.InventoryTarget)) &&
+            planner.Next(root).Kind != StepKind.Blocked)
+        {
+            var targets = report.VendorTargets.Where(t => !notSold.Contains(t.ItemId)).ToArray();
+            var routes = targets.SelectMany(t => vendor.FindRoutes(t.ItemId, rejectedShops,
+                config.AutoTeleportToShops ? shopTeleports : [], config.UseLifestream && ipc.TravelLoaded, ShoppingBudget));
+            visit = ShopSelection.ChooseVisit(targets, routes, ShoppingBudget, config.MaxUnitPrice, data.Count);
+        }
+        if (visit == null && pending.Kind == StepKind.Buy && pending.Material is { } item)
+        {
+            var route = RouteFor(item.ItemId);
+            if (route != null)
+            {
+                int have = data.Count(item.ItemId);
+                int missing = Math.Max(0, pending.InventoryTarget - have);
+                if (missing > 0)
+                    visit = new(route, [new(item.ItemId, item.Name, have, missing, pending.InventoryTarget, MaterialSource.Vendor, IsGatherable(item.ItemId))],
+                        (long)route.Offer.Price * missing + (route.Teleport?.Cost ?? 0));
+            }
+        }
+        if (visit == null) return;
+        shoppingVisit = visit;
+        purchaseBatch.AddRange(visit.Targets);
+        if (!NextPurchase()) ResetShopping();
+    }
+
+    // Recheck live stock before every line (including after travel). The queue is
+    // scoped to this root recipe and is discarded when paused, skipped or replanned.
+    private bool NextPurchase()
+    {
+        while (purchaseBatch.Count > 0)
+        {
+            var line = purchaseBatch[0];
+            int missing = Math.Max(0, line.Target - data.Count(line.ItemId));
+            if (missing > 0)
+            {
+                pending = new(StepKind.Buy, null, new(line.ItemId, line.Name, missing), Math.Min(99, missing),
+                    $"Buy {missing} × {line.Name}.", line.Target);
+                return true;
+            }
+            purchaseBatch.RemoveAt(0);
+        }
+        return false;
+    }
+
+    private void FinishShoppingVisit()
+    {
+        var name = shoppingVisit?.Route.Offer.NpcName ?? vendor.CurrentName;
+        vendor.ClearRoute();
+        ResetShopping();
+        Say($"Shopping visit at {name} finished. Checking remaining recipe materials.");
+        phase = Phase.Plan;
+    }
+
+    private void RejectShopItem(uint itemId, ShopRoute route)
+    {
+        var offer = route.Offer;
+        rejectedShops.Add((itemId, offer.NpcId, offer.ShopId, offer.Territory));
+        if (rejectedShops.Count(x => x.Item == itemId) >= 8) notSold.Add(itemId);
+    }
+
     private void RejectVendor(string why)
     {
-        if (pending?.Material is { } material && vendor.Route is { } route)
-        {
-            var offer = route.Offer;
-            rejectedShops.Add((material.ItemId, offer.NpcId, offer.ShopId, offer.Territory));
-            if (rejectedShops.Count(x => x.Item == material.ItemId) >= 8) notSold.Add(material.ItemId);
-        }
+        if (vendor.Route is { } route)
+            foreach (var line in purchaseBatch) RejectShopItem(line.ItemId, route);
         StopOwned();
         vendor.ClearRoute();
         shopRoutes.Clear();
@@ -614,7 +690,9 @@ internal sealed class Trainer(
             if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent, ConditionFlag.Casting)) return;
             if (route.Teleport is { } teleport)
             {
-                if (!data.TeleportToShop(teleport, Math.Max(0, ShoppingBudget - route.Offer.Price), config.MaxShopTeleportFee, out uint fee))
+                long reserve = Math.Min(Math.Max(0, ShoppingBudget - teleport.Cost),
+                    Math.Max((long)route.Offer.Price, (shoppingVisit?.EstimatedCost ?? route.Offer.Price) - teleport.Cost));
+                if (!data.TeleportToShop(teleport, Math.Max(0, ShoppingBudget - reserve), config.MaxShopTeleportFee, out uint fee))
                 { RejectVendor("Shop teleport unavailable or exceeds your gil limit."); return; }
                 spent += fee; // conservative reservation of the displayed live fare
                 nativeTravel = true;
@@ -667,35 +745,54 @@ internal sealed class Trainer(
 
     private void Buy(DateTime now)
     {
+        if (!NextPurchase()) { FinishShoppingVisit(); return; }
         if (pending?.Material is not { } material) { BlockRoot("No pending purchase."); return; }
+        if (!vendor.Ready)
+        {
+            if (now >= deadline) RejectVendor("Gil shop closed or could not be verified.");
+            return;
+        }
+        if (data.EmptySlots == 0) { Pause("Inventory is full. Free a bag slot and resume."); return; }
         int shortage = Math.Min(99, Math.Max(0, pending.InventoryTarget - data.Count(material.ItemId)));
-        if (shortage == 0) { phase = Phase.Plan; return; }
+        if (shortage == 0) return;
         before = data.Count(material.ItemId);
         var result = vendor.Buy(material.ItemId, shortage, Math.Max(0, config.GilBudget - spent), config.MaxUnitPrice, data.Gil);
-        if (result.Pending && now < deadline) return;
-        if (result.NotSold)
+        if (result.Pending)
         {
-            RejectVendor($"{material.Name} not listed at {vendor.CurrentName}."); return;
+            if (now >= deadline) Pause("A shop transaction is still pending. Check the shop before resuming.");
+            return;
         }
-        if (!result.Submitted)
+        if (result.NotSold || (!result.Submitted && result.Message.Contains("budget", StringComparison.OrdinalIgnoreCase)))
         {
-            if (result.Message.Contains("budget", StringComparison.OrdinalIgnoreCase))
-            {
-                RejectVendor($"{material.Name}: {result.Message}"); return;
-            }
-            BlockRoot(result.Message); return;
+            // The rest of the cart may still be sold here. Reject only this item
+            // at this exact shop, and continue with the other lines.
+            if (vendor.Route is { } route) RejectShopItem(material.ItemId, route);
+            purchaseBatch.RemoveAt(0);
+            Say($"{material.Name}: {result.Message} Checking other items in this shop.");
+            SetPhase(Phase.Buy, 15);
+            return;
         }
-        // Reserve max submitted price immediately, even if confirmation is cancelled or delayed.
+        if (!result.Submitted) { BlockRoot(result.Message); return; }
+        // Reserve submitted price immediately, even if confirmation is cancelled or delayed.
         spent += result.Cost;
-        Say(result.Message);
+        purchaseExpected = checked(before + result.Quantity);
+        Say($"{material.Name}: {result.Message} ({purchaseBatch.Count} shopping line(s) remaining.)");
         SetPhase(Phase.WaitBuy, 25);
     }
+
     private void WaitBuy(DateTime now)
     {
-        if (pending?.Material is not { } item) { BlockRoot("Purchase target lost."); return; }
-        if (data.Count(item.ItemId) > before)
-        { vendor.Close(); Say($"Inventory confirmed purchase of {item.Name}."); phase = Phase.Plan; return; }
-        if (now >= deadline) BlockRoot("Purchase did not increase inventory. Check shop confirmation, inventory and gil.");
+        if (pending?.Material is not { } item || purchaseBatch.Count == 0) { BlockRoot("Purchase target lost."); return; }
+        if (data.Count(item.ItemId) >= purchaseExpected && vendor.Ready && !vendor.TransactionPending)
+        {
+            Say($"Inventory confirmed purchase of {item.Name}.");
+            // If a stack limit split a line, NextPurchase keeps that line active.
+            // Otherwise it advances to the next line without closing the shop.
+            if (!NextPurchase()) { FinishShoppingVisit(); return; }
+            SetPhase(Phase.Buy, 15);
+            return;
+        }
+        if (now >= deadline) Pause("Purchase was not fully confirmed. Check shop confirmation, inventory and gil before resuming.");
     }
     private void HoldForMaterials(string why, bool externalOnly = false)
     {
@@ -879,6 +976,6 @@ internal sealed class Trainer(
         bool logReady = player.IsLoaded && client.IsLoggedIn && data.LogReady;
         View = new TrainerView(level, player.IsLoaded && client.IsLoggedIn, logReady, rows.Count,
             rows.Count(r => r.Complete), rows, ipc.ArtisanLoaded, ipc.NavLoaded, ipc.GatherLoaded, ipc.GatherCompatible,
-            Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray(), materialReport, gearCondition, repairEnabled, data.CurrentJob, menu.ReadyForJob(GameData.BlacksmithJob));
+            Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray(), materialReport, gearCondition, repairEnabled, data.CurrentJob, menu.ReadyForJob(GameData.BlacksmithJob), shoppingVisit?.Route.Offer.NpcName ?? "", purchaseBatch.Count, shoppingVisit?.Targets.Count ?? 0);
     }
 }

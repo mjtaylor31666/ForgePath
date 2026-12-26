@@ -3,7 +3,7 @@
 
 ForgePath is a development-stage, independently created Dalamud plugin. It reads your character's normal Blacksmith crafting notebook and plans first-time syntheses using your actual job level, recipe unlocks, crafting-log completion and inventory. It coordinates existing third-party plugins rather than implementing crafting or gathering rotations itself.
 
-**Status:** Development release, v0.3.0.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required.
+**Status:** Development release, v0.3.1.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required.
 
 ## In-game interface
 
@@ -150,3 +150,20 @@ ForgePath/
 ```
 
 See [TESTING.md](TESTING.md) for the planned verification sequence.
+
+
+### v0.3.1 grouped crafting-material shopping
+
+- Enabled by default: build a single shopping list from the current recipe and its
+  required subcrafts, using existing inventory and combining duplicate ingredients.
+- Prefer a reachable verified gil shop that covers the most missing material types;
+  keep it open while buying each required quantity. When several different shops
+  are needed, finish the current visit before planning the next one.
+- FFXIV submits purchases one item type at a time. ForgePath sequences them in
+  the same visit, confirms the expected inventory increase and settled transaction
+  before continuing, and checks the live unit price and session gil budget each time.
+- A failed item in one shop does not discard the other items on that visit.
+  The trainer replans any remaining materials through other gil shops, gathering
+  or subcrafting. Shop and travel costs still respect your settings.
+- See the shopping progress on the Trainer tab. Settings → Materials can disable
+  grouped purchases to restore one-material planning.

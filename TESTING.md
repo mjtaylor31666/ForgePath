@@ -4,7 +4,7 @@
 
 ## Automated build checks
 
-- [ ] `dotnet run --project Tests/ForgePath.Tests.csproj -c Release`: all planner checks pass.
+- [ ] `dotnet run --project Tests/ForgePath.Tests.csproj -c Release`: all planner and menu-handoff checks pass.
 - [ ] `dotnet build ForgePath/ForgePath.csproj -c Release -p:Platform=x64`: compiles against the matching Dalamud API.
 - [ ] `scripts/Build.ps1`: validates generated package includes `ForgePath.dll` and `ForgePath.json`.
 - [ ] GitHub workflow completes successfully.
@@ -15,6 +15,7 @@
 
 1. Open normal crafting log on a Blacksmith character. Open `/forgepath`. Compare level, at least ten completed checks and unfinished recipes against the real game UI. Confirm completed recipes are not shown and increasing job level changes locked status.
 2. Use Craft This Recipe for an inexpensive unfinished Level 1–5 recipe with materials already on hand. Confirm only one synth is submitted to Artisan and the completion mark changes.
+2a. Queue at least three inexpensive eligible recipes. Verify that after Artisan finishes and closes the crafting window, ForgePath opens the exact next recipe without a manual keypress and dispatches it once the menu is ready. Repeat after a subcraft, supplier purchase and GBR gathering task. Verify pause/stop prevent additional requests, and a blocked menu pauses after 25 seconds.
 3. Select an unfinished recipe missing a low-tier item sold by Smydhaemr. Start within the Upper Decks, verify navigation targets the actual guild supplier. Confirm exactly the shortage is purchased, then the inventory is rechecked. Repeat with a zero budget and with an unrelated shop open; no purchase should be submitted.
 4. Try a gatherable ingredient not sold by the supplier. Confirm GBR's temporary list contains the correct item and inventory target; existing lists restore on stop or completion. Check return to the Blacksmith gearset and craft only when inventory has increased enough.
 5. Try a missing Blacksmith-made intermediate. Verify child recipe first, then parent. Enable another job only with a valid gearset and sufficient level; verify the job switch and child output, then the Blacksmith root.

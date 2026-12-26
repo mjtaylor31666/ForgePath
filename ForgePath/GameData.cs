@@ -96,6 +96,14 @@ internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
     public int Level => LevelFor(BlacksmithJob);
     public uint CurrentJob => player.IsLoaded ? player.ClassJob.RowId : 0;
     public bool IsBlacksmith => CurrentJob == BlacksmithJob;
+    public bool LogReady
+    {
+        get
+        {
+            var note = RecipeNote.Instance();
+            return note != null && note->IsRecipeListReady;
+        }
+    }
     public bool Complete(uint id) => player.IsLoaded && QuestManager.IsRecipeComplete(id);
     public bool Eligible(RecipeInfo recipe)
     {

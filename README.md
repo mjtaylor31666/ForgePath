@@ -3,7 +3,7 @@
 
 ForgePath is a development-stage, independently created Dalamud plugin. It reads your character's normal Blacksmith crafting notebook and plans first-time syntheses using your actual job level, recipe unlocks, crafting-log completion and inventory. It coordinates existing third-party plugins rather than implementing crafting or gathering rotations itself.
 
-**Status:** Source project, v0.1.0.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required. The repository index intentionally starts as an empty array until a real binary release exists.
+**Status:** Development release, v0.1.1.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required. The repository index intentionally starts as an empty array until a real binary release exists.
 
 ## In-game interface
 
@@ -39,7 +39,7 @@ GBR's gather-only bridge is **version dependent** rather than a guaranteed publi
 
 1. Unlock Blacksmith at the Blacksmiths' Guild and create a Blacksmith gearset. Note the number shown in the in-game Gear Set List.
 2. Install and enable Artisan, vnavmesh and GatherBuddy Reborn; configure their settings and make sure they work individually.
-3. Load ForgePath. Open your crafting log once so its recipe-unlock data is initialized.
+3. Load ForgePath. Start Trainer will open the crafting log automatically if its recipe-unlock data is not initialized.
 4. In ForgePath → Settings, enter the Blacksmith gearset number and choose your vendor gil budget and per-item price limit.
 5. Begin close to **Smydhaemr**, the Blacksmiths' Guild supplier in **Limsa Lominsa Upper Decks**, roughly **X:10.6, Y:15.1** (nearest aethernet shard: **The Aftcastle**). Use **Capture Nearby Supplier** if its position isn't found in the game's location data, or to persist a verified world-space position.
 6. Open the Crafting Log tab and confirm it contains your real unfinished recipes. Start with one easy recipe using **Craft This Recipe**, then test the automatic trainer.
@@ -52,7 +52,7 @@ GBR's gather-only bridge is **version dependent** rather than a guaranteed publi
 3. Prefer the guild supplier for items known to be sold there. Move to the supplier with vnavmesh, then verify the live shop and price before submitting the exact item ID and shortage only. Never buy from the Market Board.
 4. If the item isn't available from the guild supplier, ask GBR to gather it to the necessary inventory total when supported.
 5. If the material is itself craftable, recursively plan a subcraft. By default, only Blacksmith subcrafts are allowed. Optional other-crafter support uses explicitly configured gearsets and checks their actual levels and recipe unlocks.
-6. Re-plan after each purchase, gathering task, or synthesis. Confirm first-time recipe completion against the live crafting-log mark; monitor inventory for intermediate and repeat crafts.
+6. Re-plan after each purchase, gathering task, or synthesis. Before every new Artisan request, automatically open the intended recipe in the in-game crafting log and wait for the menu to become ready. The menu closes before gathering, shopping, or gearset changes. Confirm first-time recipe completion against the live crafting-log mark; monitor inventory for intermediate and repeat crafts.
 7. Skip or pause on unsatisfied prerequisites, insufficient gear, missing unsupported materials, incompatible dependencies, timeouts, combat/duty/cutscene, or inventory issues. A blocked recipe includes its reason.
 8. Stop at level 100 unless **Finish crafting log after reaching level 100** is enabled.
 
@@ -116,6 +116,8 @@ ForgePath/
     GameData.cs           Real log, recipes, levels, inventory
     Planning.cs           Pure material/dependency planner
     Trainer.cs            Queue and verified progress state machine
+    CraftingMenu.cs       Opens and verifies the real recipe notebook
+    MenuHandoff.cs        Retry, readiness, and timeout policy
     Integrations.cs       Artisan / vnavmesh / GBR / optional Lifestream bridge
     Vendor.cs             Supplier detection and bounded shop purchase
     ForgePath.csproj      SDK, version and manifest metadata

@@ -38,7 +38,7 @@ public sealed class Plugin : IDalamudPlugin
         Config = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
         var game = new GameData(Data, Player);
         trainer = new Trainer(game, new Integrations(PluginInterface),
-            new Vendor(game, Config, Client, Objects, Targets, GameGui),
+            new Vendor(game, Config, Client, Objects, Targets, GameGui), new CraftingMenu(GameGui),
             Config, Player, Client, Objects, Condition, Commands, Log);
         main = new MainWindow(this);
         windows.AddWindow(main);

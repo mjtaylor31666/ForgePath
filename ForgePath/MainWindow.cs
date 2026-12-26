@@ -79,7 +79,7 @@ internal sealed class MainWindow : Window
         if (plugin.Config.UseLifestream)
             Dependency("Lifestream (optional travel)", v.Travel);
         if (!v.LogReady)
-            ImGui.TextColored(warn, "Open your in-game Crafting Log once, then refresh.");
+            ImGui.TextColored(warn, "Recipe data not loaded. Start Trainer will open the Crafting Log automatically.");
 
         ImGui.Separator();
         ImGui.TextColored(v.Running ? good : v.Paused ? warn : muted, v.Running ? "RUNNING" : v.Paused ? "PAUSED" : "IDLE");
@@ -90,7 +90,7 @@ internal sealed class MainWindow : Window
         ImGui.Text($"Vendor budget used: {v.Spent:N0} / {plugin.Config.GilBudget:N0} gil");
         ImGui.Spacing();
 
-        ImGui.BeginDisabled(v.Running || !v.LogReady || !v.Artisan || v.Level == 0);
+        ImGui.BeginDisabled(v.Running || !v.Artisan || v.Level == 0);
         if (ImGui.Button(v.Paused ? "New Session" : "Start Trainer", new Vector2(135, 0)))
             plugin.Enqueue(t => t.Start());
         ImGui.EndDisabled();

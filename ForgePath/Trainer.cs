@@ -3,19 +3,20 @@ using Dalamud.Plugin.Services;
 
 namespace ForgePath;
 
-internal enum Phase { Idle, Plan, Navigate, OpenShop, Buy, WaitBuy, WaitGather, WaitCraft, WaitGearset, WaitTravel }
+internal enum Phase { Idle, Plan, OpenLog, PrepareCraft, LeaveMenu, Navigate, OpenShop, Buy, WaitBuy, WaitGather, WaitCraft, WaitGearset, WaitTravel }
 internal sealed record RecipeStatus(RecipeInfo Recipe, bool Complete, bool Eligible, string? Blocked);
 internal sealed record TrainerView(int Level, bool LoggedIn, bool LogReady, int Total, int Completed,
     IReadOnlyList<RecipeStatus> Rows, bool Artisan, bool Nav, bool Gather, bool GatherCompatible,
     bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History);
 
 internal sealed class Trainer(
-    GameData data, Integrations ipc, Vendor vendor, Configuration config, IPlayerState player,
+    GameData data, Integrations ipc, Vendor vendor, CraftingMenu menu, Configuration config, IPlayerState player,
     IClientState client, IObjectTable objects, ICondition condition, ICommandManager commands, IPluginLog log)
 {
     private readonly Dictionary<uint,string> blocked = new();
     private readonly HashSet<uint> notSold = [];
     private readonly List<string> history = [];
+    private readonly MenuHandoff handoff = new();
     private RecipeInfo? root;
     private WorkStep? pending;
     private Phase phase;
@@ -31,7 +32,7 @@ internal sealed class Trainer(
     private bool wasComplete;
     private bool repeatRoot;
     private int before;
-    private string status = "Open the crafting log once, then start the trainer.";
+    private string status = "Ready to start. ForgePath will open the crafting log as needed.";
     private int level;
     private long spent;
     private IReadOnlyList<RecipeStatus> rows = [];
@@ -59,11 +60,10 @@ internal sealed class Trainer(
         if (data.Level == 0) { Say("Unlock Blacksmith at the guild first."); return; }
         if (ipc.ArtisanBusy || ipc.ArtisanStopped) { Say("Artisan is already busy or externally stopped. Finish/resume its work first."); return; }
         Refresh();
-        if (!View.LogReady) { Say("Open the in-game Crafting Log once, then refresh."); return; }
         blocked.Clear(); notSold.Clear(); history.Clear(); spent = 0; xpRepeats = 0;
         root = recipeId is uint id ? data.Recipes.FirstOrDefault(r => r.Id == id) : null;
         singleRecipe = recipeId.HasValue;
-        if (singleRecipe && (root == null || data.Complete(root.Id) || !data.Eligible(root)))
+        if (singleRecipe && (root == null || data.Complete(root.Id) || (View.LogReady && !data.Eligible(root))))
         { root = null; Say("Select an unlocked, unfinished recipe."); return; }
         repeatRoot = false;
         contentId = player.ContentId;
@@ -94,7 +94,6 @@ internal sealed class Trainer(
         if (!ipc.ArtisanLoaded || ipc.ArtisanBusy || ipc.ArtisanStopped)
         { Say("Finish or resume Artisan's existing work before resuming ForgePath."); Publish(); return; }
         Refresh();
-        if (!View.LogReady) { Say("Open the in-game Crafting Log once, then resume."); Publish(); return; }
         Running = true; Paused = false; phase = Phase.Plan;
         Say("Resumed. Checking live inventory."); Publish();
     }
@@ -142,6 +141,7 @@ internal sealed class Trainer(
     private void SetPhase(Phase p, int seconds)
     {
         phase = p; started = DateTime.UtcNow; deadline = started.AddSeconds(seconds); busySeen = false;
+        if (p is Phase.OpenLog or Phase.PrepareCraft) handoff.Begin(started, TimeSpan.FromSeconds(seconds));
     }
 
     public void Tick()
@@ -169,12 +169,16 @@ internal sealed class Trainer(
             if (objects.LocalPlayer == null) return;
             if (!ipc.ArtisanLoaded) { Stop("Artisan was unloaded."); return; }
             if (phase != Phase.WaitGather && phase != Phase.WaitCraft && phase != Phase.WaitGearset &&
-                phase != Phase.WaitBuy && phase != Phase.WaitTravel && ipc.ArtisanBusy)
+                phase != Phase.WaitBuy && phase != Phase.WaitTravel && phase != Phase.OpenLog &&
+                phase != Phase.PrepareCraft && phase != Phase.LeaveMenu && ipc.ArtisanBusy)
             { status = "Waiting for Artisan to become idle."; Publish(); return; }
 
             switch (phase)
             {
                 case Phase.Plan: Plan(); break;
+                case Phase.OpenLog: OpenLog(now); break;
+                case Phase.PrepareCraft: PrepareCraft(now); break;
+                case Phase.LeaveMenu: LeaveMenu(now); break;
                 case Phase.Navigate: Navigate(now); break;
                 case Phase.OpenShop: OpenShop(now); break;
                 case Phase.Buy: Buy(now); break;
@@ -201,6 +205,12 @@ internal sealed class Trainer(
     private void Plan()
     {
         vendor.Close();
+        if (!data.LogReady)
+        {
+            SetPhase(Phase.OpenLog, 25);
+            Say("Opening the in-game Crafting Log to load recipe data.");
+            return;
+        }
         if (root != null && !repeatRoot && data.Complete(root.Id))
         {
             Say($"Crafting log confirmed: {root.Name}.");
@@ -208,6 +218,8 @@ internal sealed class Trainer(
             if (singleRecipe) { Stop("Selected recipe completed."); return; }
             nextScan = DateTime.MinValue;
         }
+        if (singleRecipe && root != null && !data.Eligible(root))
+        { BlockRoot("Selected recipe is not unlocked or is above your current level."); return; }
         if (!singleRecipe && !config.ContinueAt100 && data.Level >= 100)
         { Stop("Blacksmith level 100 reached! Enable 'finish log at level 100' to continue."); return; }
         if (data.EmptySlots == 0) { Pause("Inventory is full. Free a bag slot and resume."); return; }
@@ -242,23 +254,127 @@ internal sealed class Trainer(
 
         pending = planner.Next(root);
         if (pending.Kind == StepKind.Blocked) { BlockRoot(pending.Message); return; }
+        if (pending.Kind == StepKind.Craft && pending.Recipe is { } recipe && data.CurrentJob == recipe.Job)
+        {
+            SetPhase(Phase.PrepareCraft, 25);
+            Say($"Preparing crafting menu for {recipe.Name}.");
+        }
+        else
+        {
+            // Persist the planned non-craft step while the notebook closes.
+            // Replanning here could reopen a notebook whose data has just unloaded.
+            SetPhase(Phase.LeaveMenu, 25);
+        }
+    }
+
+    private void LeaveMenu(DateTime now)
+    {
+        if (now >= deadline)
+        { Pause("Could not leave the crafting or gathering stance. Check for a dialog or external task, then Resume."); return; }
+        if (pending == null || root == null) { BlockRoot("Pending task lost."); return; }
+        if (!LeaveCraftingMenu()) return;
+        if (ipc.ArtisanStopped) { Pause("Artisan has an external stop request. Clear it, then Resume."); return; }
         switch (pending.Kind)
         {
             case StepKind.Craft:
                 var recipe = pending.Recipe!;
-                if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent)) return;
-                if (ipc.ArtisanBusy) return;
-                if (data.CurrentJob != recipe.Job)
-                {
-                    int gearset = config.GearsetFor(recipe.Job);
-                    if (gearset is < 1 or > 100)
-                    { Pause($"Switch to {JobName(recipe.Job)} manually or configure a gearset, then resume."); return; }
-                    desiredJob = recipe.Job;
-                    commands.ProcessCommand($"/gearset change {gearset}");
-                    SetPhase(Phase.WaitGearset, 15);
-                    Say($"Switching to {JobName(recipe.Job)} gearset #{gearset}.");
-                    return;
-                }
+                if (data.CurrentJob == recipe.Job) { phase = Phase.Plan; return; }
+                int gearset = config.GearsetFor(recipe.Job);
+                if (gearset is < 1 or > 100)
+                { Pause($"Switch to {JobName(recipe.Job)} manually or configure a gearset, then resume."); return; }
+                desiredJob = recipe.Job;
+                commands.ProcessCommand($"/gearset change {gearset}");
+                SetPhase(Phase.WaitGearset, 15);
+                Say($"Switching to {JobName(recipe.Job)} gearset #{gearset}.");
+                return;
+            case StepKind.Buy:
+                if (pending.Material is { } material && data.Count(material.ItemId) >= pending.InventoryTarget)
+                { phase = Phase.Plan; return; }
+                SetPhase(Phase.Navigate, 110);
+                Say(pending.Message);
+                return;
+            case StepKind.Gather:
+                if (pending.Material is { } gather && data.Count(gather.ItemId) >= pending.Quantity)
+                { phase = Phase.Plan; return; }
+                if (ipc.GatherBusy) { Stop("GatherBuddy Reborn already has an active job; finish it before starting ForgePath."); return; }
+                if (ipc.NavBusy) { Stop("vnavmesh is already moving; stop the unrelated route first."); return; }
+                ownsGather = true;
+                ipc.StartGather($"ForgePath-{root.Id}", pending.Material!.ItemId, pending.Quantity);
+                Say(pending.Message + $" Target total: {pending.Quantity}.");
+                SetPhase(Phase.WaitGather, 1800);
+                return;
+            default:
+                BlockRoot("Unexpected pending task.");
+                return;
+        }
+    }
+    // A recipe log can keep the character in the preparing-to-craft stance.
+    // Close it before navigation, gathering or a gearset change, then let the
+    // game finish standing up. Never close an active synthesis.
+    private bool LeaveCraftingMenu()
+    {
+        if (menu.SynthesisActive || ipc.ArtisanBusy || condition.Any(ConditionFlag.ExecutingCraftingAction))
+            return false;
+        if (menu.Visible)
+        {
+            menu.Close();
+            status = "Closing the crafting menu before the next material or gearset task.";
+            return false;
+        }
+        if (condition.Any(ConditionFlag.Crafting, ConditionFlag.PreparingToCraft,
+            ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent))
+        {
+            status = "Waiting for the character to leave the previous crafting or gathering stance.";
+            return false;
+        }
+        return true;
+    }
+
+    private bool SafeToOpenMenu() => !ipc.ArtisanBusy && !menu.SynthesisActive &&
+        !condition.Any(ConditionFlag.ExecutingCraftingAction, ConditionFlag.Gathering,
+            ConditionFlag.ExecutingGatheringAction, ConditionFlag.OccupiedInEvent, ConditionFlag.Casting,
+            ConditionFlag.OccupiedInQuestEvent, ConditionFlag.Unconscious);
+
+    private void OpenLog(DateTime now)
+    {
+        switch (handoff.Poll(now, SafeToOpenMenu(), data.LogReady))
+        {
+            case MenuAction.Open: menu.Open(); break;
+            case MenuAction.Ready:
+                Refresh();
+                phase = Phase.Plan;
+                Say("Crafting log loaded. Continuing queue.");
+                break;
+            case MenuAction.TimedOut:
+                Pause("Crafting log did not load automatically. Check for an open dialog or game restriction, then Resume.");
+                break;
+        }
+    }
+
+    private void PrepareCraft(DateTime now)
+    {
+        if (pending?.Recipe is not { } recipe) { BlockRoot("Craft target lost."); return; }
+        if (ipc.ArtisanStopped) { Pause("Artisan has an external stop request. Clear it, then Resume."); return; }
+        if (data.CurrentJob != recipe.Job) { phase = Phase.Plan; return; }
+        // Do not let the Crafting/PreparingToCraft stance itself stall the queue.
+        // A real synthesis, action animation, external job or dialog still blocks the handoff.
+        switch (handoff.Poll(now, SafeToOpenMenu(), menu.ReadyFor(recipe.Id)))
+        {
+            case MenuAction.Open:
+                menu.Open(recipe.Id);
+                status = $"Opening crafting log for {recipe.Name}…";
+                return;
+            case MenuAction.Wait:
+                return;
+            case MenuAction.TimedOut:
+                Pause($"Crafting menu did not become ready for {recipe.Name}. Check Artisan or an open in-game dialog, then Resume.");
+                return;
+            case MenuAction.Ready:
+                // Player inventory/unlocks may have changed while the menu was loading.
+                if (!data.Eligible(recipe) || recipe.Ingredients.GroupBy(i => i.ItemId)
+                    .Any(g => data.Count(g.Key) < g.Sum(i => i.Amount)) ||
+                    (root?.Id == recipe.Id && !repeatRoot && data.Complete(recipe.Id)))
+                { phase = Phase.Plan; return; }
                 wasComplete = data.Complete(recipe.Id);
                 before = data.Count(recipe.ResultId);
                 beforeXp = data.Experience; beforeLevel = data.Level;
@@ -266,22 +382,10 @@ internal sealed class Trainer(
                 ipc.Craft(recipe.Id);
                 Say(pending.Message);
                 SetPhase(Phase.WaitCraft, 240);
-                break;
-            case StepKind.Buy:
-                SetPhase(Phase.Navigate, 110);
-                Say(pending.Message);
-                break;
-            case StepKind.Gather:
-                if (ipc.GatherBusy) { Stop("GatherBuddy Reborn already has an active job; finish it before starting ForgePath."); return; }
-                if (ipc.NavBusy) { Stop("vnavmesh is already moving; stop the unrelated route first."); return; }
-                if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent)) return;
-                ownsGather = true;
-                ipc.StartGather($"ForgePath-{root.Id}", pending.Material!.ItemId, pending.Quantity);
-                Say(pending.Message + $" Target total: {pending.Quantity}.");
-                SetPhase(Phase.WaitGather, 1800);
-                break;
+                return;
         }
     }
+
     private void Navigate(DateTime now)
     {
         if (client.TerritoryType != vendor.Zone)
@@ -393,7 +497,7 @@ internal sealed class Trainer(
         busySeen |= busy;
         bool marked = !wasComplete && data.Complete(recipe.Id);
         bool output = data.Count(recipe.ResultId) > before;
-        if (!busy && now - started >= TimeSpan.FromSeconds(3) && (marked || output))
+        if (!busy && !menu.SynthesisActive && now - started >= TimeSpan.FromSeconds(3) && (marked || output))
         {
             ownsArtisan = false;
             if (root?.Id == recipe.Id && !repeatRoot && !data.Complete(recipe.Id))
@@ -449,14 +553,9 @@ internal sealed class Trainer(
         rows = data.Recipes.Select(r => new RecipeStatus(r, data.Complete(r.Id), data.Eligible(r), blocked.GetValueOrDefault(r.Id))).ToArray();
         Publish();
     }
-    private unsafe void Publish()
+    private void Publish()
     {
-        bool logReady = false;
-        if (player.IsLoaded && client.IsLoggedIn)
-        {
-            var note = FFXIVClientStructs.FFXIV.Client.Game.UI.RecipeNote.Instance();
-            logReady = note != null && note->IsRecipeListReady;
-        }
+        bool logReady = player.IsLoaded && client.IsLoggedIn && data.LogReady;
         View = new TrainerView(level, player.IsLoaded && client.IsLoggedIn, logReady, rows.Count,
             rows.Count(r => r.Complete), rows, ipc.ArtisanLoaded, ipc.NavLoaded, ipc.GatherLoaded, ipc.GatherCompatible,
             Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray());

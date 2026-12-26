@@ -54,4 +54,20 @@ Check(P([blade,ingot,alternative], new() { [11]=1,[13]=1 }).Next(blade).Recipe?.
 var cross = new RecipeInfo(9, "other job subcraft", 10, 10, 1, [N(15,1)], Job: 8);
 Check(P([blade,cross], new() { [11]=1,[15]=1 }).Next(blade).Recipe?.Job == 8, "Planner can route eligible cross-job ingredient recipes");
 
-Console.WriteLine($"{checks} planner checks passed.");
+var t = DateTime.UnixEpoch;
+var handoff = new MenuHandoff();
+handoff.Begin(t, TimeSpan.FromSeconds(25));
+Check(handoff.Poll(t, true, false) == MenuAction.Open, "Closed crafting log requests an automatic open");
+Check(handoff.Poll(t.AddMilliseconds(350), true, false) == MenuAction.Wait, "Opening is throttled while the log loads");
+Check(handoff.Poll(t.AddSeconds(2), true, false) == MenuAction.Open, "A log that failed to open is retried");
+Check(handoff.Poll(t.AddSeconds(3), false, true) == MenuAction.Wait, "Busy synthesis blocks dispatch even if the log exists");
+Check(handoff.Poll(t.AddSeconds(4), true, true) == MenuAction.Wait, "Require two ready observations before dispatch");
+Check(handoff.Poll(t.AddSeconds(4.35), true, true) == MenuAction.Ready, "Ready exact recipe allows Artisan dispatch");
+handoff.Begin(t.AddSeconds(5), TimeSpan.FromSeconds(25));
+Check(handoff.Poll(t.AddSeconds(5), true, false) == MenuAction.Open, "A new task opens its own recipe without inheriting previous readiness");
+Check(handoff.Poll(t.AddSeconds(6), true, true) == MenuAction.Wait, "New recipe must settle before sending");
+Check(handoff.Poll(t.AddSeconds(7), false, true) == MenuAction.Wait, "Intervening busy state resets readiness");
+Check(handoff.Poll(t.AddSeconds(8), true, true) == MenuAction.Wait, "Resume requires fresh stable readiness");
+Check(handoff.Poll(t.AddSeconds(30), true, false) == MenuAction.TimedOut, "A persistently blocked menu pauses instead of retrying forever");
+
+Console.WriteLine($"{checks} planner and crafting-handoff checks passed.");

@@ -13,6 +13,7 @@ internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
     internal const uint BlacksmithJob = 9;
     internal const uint CraftType = 1;
     public List<RecipeInfo> Recipes { get; } = [];
+    public ShopCatalog Shops { get; } = new(data);
     public List<RecipeInfo> AllRecipes { get; } = [];
     public HashSet<uint> VendorItems { get; } = [];
     public HashSet<uint> GatherItems { get; } = [];
@@ -65,6 +66,8 @@ internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
             if (r.CraftType.RowId == CraftType) Recipes.Add(info);
         }
         if (Recipes.Count == 0) throw new InvalidOperationException("No normal Blacksmith notebook recipes were found. Check the game/API version.");
+        try { Shops.Load(AllRecipes.SelectMany(r => r.Ingredients).Select(i => i.ItemId).ToHashSet()); }
+        catch (Exception ex) { Plugin.Log.Warning($"ForgePath gil-shop index: {ex.Message}. Guild fallback remains available."); }
         Recipes.Sort((a,b) => a.Level == b.Level ? a.Id.CompareTo(b.Id) : a.Level.CompareTo(b.Level));
 
         foreach (var item in data.GetExcelSheet<Item>(ClientLanguage.English))
@@ -88,6 +91,30 @@ internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
         }
         // Limsa Lominsa Upper Decks; if a Level entry is absent, capture the visible NPC once.
         if (VendorZone == 0) VendorZone = 128;
+    }
+
+    public IReadOnlyList<ShopTeleport> ShopTeleports()
+    {
+        var telepo = Telepo.Instance();
+        if (telepo == null || !player.IsLoaded) return [];
+        var list = telepo->UpdateAetheryteList();
+        if (list == null) return [];
+        var result = new List<ShopTeleport>();
+        foreach (var entry in *list)
+            if (entry.TerritoryId != 0 && entry.AetheryteId != 0 && entry.Ward == 0 && entry.Plot == 0 && entry.SubIndex == 0)
+                result.Add(new(entry.AetheryteId, entry.SubIndex, entry.TerritoryId, entry.GilCost));
+        return result;
+    }
+    public bool TeleportToShop(ShopTeleport route, long budget, int maxFee, out uint fee)
+    {
+        fee = 0;
+        var current = ShopTeleports().FirstOrDefault(t => t.AetheryteId == route.AetheryteId &&
+            t.SubIndex == route.SubIndex && t.Territory == route.Territory);
+        if (current == null || current.Cost > maxFee || current.Cost > budget || current.Cost > Gil) return false;
+        var telepo = Telepo.Instance();
+        if (telepo == null || telepo->ActiveTeleportRequest || !telepo->Teleport(current.AetheryteId, current.SubIndex)) return false;
+        fee = current.Cost;
+        return true;
     }
 
     public int LevelFor(uint jobId) => player.IsLoaded && data.GetExcelSheet<ClassJob>().TryGetRow(jobId, out var job)
@@ -127,7 +154,17 @@ internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
         }
     }
     public bool Complete(uint id) => player.IsLoaded && QuestManager.IsRecipeComplete(id);
+    private readonly HashSet<uint> knownUnlocked = [];
+    private ulong unlockCharacter;
     public bool Eligible(RecipeInfo recipe)
+    {
+        if (!player.IsLoaded || recipe.Level > LevelFor(recipe.Job)) return false;
+        if (unlockCharacter != player.ContentId) { knownUnlocked.Clear(); unlockCharacter = player.ContentId; }
+        if (EligibleNow(recipe)) { knownUnlocked.Add(recipe.Id); return true; }
+        // A job switch or closed notebook must not erase a confirmed unlock on this character.
+        return knownUnlocked.Contains(recipe.Id);
+    }
+    public bool EligibleNow(RecipeInfo recipe)
     {
         if (!player.IsLoaded || recipe.Level > LevelFor(recipe.Job) || recipe.Id > ushort.MaxValue) return false;
         var note = RecipeNote.Instance();

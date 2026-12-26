@@ -40,3 +40,9 @@
 - Interrupt GBR before its targets arrive. Verify one isolated retry, then alternative source or manual hold instead of unlimited retry. Supply a nested intermediate manually while the log is closed; verify automatic reopening and resumption.
 - Start outside Limsa with Lifestream disabled and a missing gatherable vendor item; verify gathering rather than a forced travel pause. Vendor-only items must remain listed.
 - Test incorrect or absent gearsets, locked subcrafts, low levels, and a failed Artisan craft consuming ingredients. Verify job-matching sets only, bounded retry, and clear failure/status.
+
+## v0.3.0 live checks
+- Start while Botanist is equipped with Alchemist notebook visible; verify switching to saved Blacksmith gearset, opening correct notebook, and choosing a real eligible Blacksmith recipe. Repeat after completing a gathered/subcrafted root. Verify accurate diagnostics if no unlocked recipes remain.
+- With the first-time level band completed and XP fallback on, verify a material-recovery repeat can continue rather than silently exiting. Test lower-level obtainable repeat and repeat cap.
+- Pick a missing ingredient sold by a normal gil NPC other than Smydhaemr. Test a direct shop and a shop with exactly one matching named menu option. Check live confirmed price, exact item and deficit, and no purchases in exchanges or unrelated shops.
+- Test an attuned remote shop with teleport enabled, no attunement, price over cap, route failure, incorrect or closed shop, and exhausted budget. Verify the trainer tries another safe shop or gathering/crafting and never buys from an unverified handler.

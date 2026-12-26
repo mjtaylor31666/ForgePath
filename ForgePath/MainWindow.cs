@@ -113,9 +113,11 @@ internal sealed class MainWindow : Window
         ImGui.TextColored(good, $"{v.Completed:N0} / {v.Total:N0}");
         ImGui.ProgressBar(v.Total > 0 ? (float)v.Completed / v.Total : 0, new Vector2(-1, 0),
             $"{v.Total-v.Completed:N0} unfinished");
+        ImGui.TextDisabled($"Equipped job: {Trainer.JobName(v.CurrentJob)}  •  {v.Rows.Count(r => !r.Complete && r.Eligible):N0} unlocked unfinished");
+        if (!v.BlacksmithNotebookReady && !v.Running) ImGui.TextDisabled("Start Trainer will switch to Blacksmith and open its notebook.");
         ImGui.Spacing();
         var budget = plugin.Config.GilBudget;
-        ImGui.Text($"Vendor budget • {v.Spent:N0} / {budget:N0} gil");
+        ImGui.Text($"Shop & travel budget • {v.Spent:N0} / {budget:N0} gil");
         ImGui.ProgressBar(budget > 0 ? Math.Clamp((float)v.Spent / budget, 0, 1) : 0, new Vector2(-1, 0),
             budget > 0 ? $"{Math.Max(0, budget - v.Spent):N0} gil remaining" : "Purchases disabled (zero budget)");
         if (v.GearCondition >= 0)
@@ -374,14 +376,23 @@ internal sealed class MainWindow : Window
         ImGui.TextDisabled("This button changes Artisan's persistent repair settings.");
 
         ImGui.Spacing(); ImGui.Separator(); ImGui.Text("Materials");
-        changed |= Check("Buy from the Blacksmiths' Guild supplier", c.AutoBuy, x => c.AutoBuy = x);
+        changed |= Check("Buy missing materials from NPC gil shops", c.AutoBuy, x => c.AutoBuy = x);
         int budget = c.GilBudget, price = c.MaxUnitPrice;
         ImGui.SetNextItemWidth(125);
-        if (ImGui.InputInt("Session vendor budget (gil)", ref budget))
+        if (ImGui.InputInt("Session shop & teleport budget (gil)", ref budget))
         { c.GilBudget = Math.Clamp(budget, 0, 100_000_000); changed = true; }
         ImGui.SetNextItemWidth(125);
         if (ImGui.InputInt("Max gil per item", ref price))
         { c.MaxUnitPrice = Math.Clamp(price, 0, 1_000_000); changed = true; }
+        changed |= Check("Teleport to attuned NPC shop zones", c.AutoTeleportToShops, x => c.AutoTeleportToShops = x);
+        if (c.AutoTeleportToShops)
+        {
+            int maxFee = c.MaxShopTeleportFee;
+            ImGui.SetNextItemWidth(125);
+            if (ImGui.InputInt("Maximum shop teleport fee", ref maxFee))
+            { c.MaxShopTeleportFee = Math.Clamp(maxFee, 0, 10000); changed = true; }
+        }
+        ImGui.TextWrapped("Nearest reachable gil shops are checked before gathering. Shop teleports count toward the session budget.");
         changed |= Check("Gather missing raw materials with GatherBuddy Reborn", c.AutoGather, x => c.AutoGather = x);
         changed |= Check("Batch missing gatherable materials into one list", c.BatchGathering, x => c.BatchGathering = x);
         changed |= Check("Automatically craft missing materials with other crafting jobs", c.AllowOtherCrafts, x => c.AllowOtherCrafts = x);
@@ -401,7 +412,7 @@ internal sealed class MainWindow : Window
             ImGui.TreePop();
         }
         changed |= Check("Use Lifestream for optional cross-zone travel", c.UseLifestream, x => c.UseLifestream = x);
-        ImGui.TextDisabled("When the supplier is out of reach, gathering and subcrafts take priority. Teleport charges are separate.");
+        ImGui.TextDisabled("Optional Limsa aethernet travel. Lifestream charges are separate; ordinary shop teleports count toward the budget.");
 
         ImGui.Spacing(); ImGui.Separator(); ImGui.Text("Supplier");
         ImGui.Text("Smydhaemr • Limsa Lominsa Upper Decks • X:10.6 Y:15.1");

@@ -3,11 +3,11 @@ using Dalamud.Plugin.Services;
 
 namespace ForgePath;
 
-internal enum Phase { Idle, Plan, OpenLog, PrepareCraft, LeaveMenu, Navigate, OpenShop, Buy, WaitBuy, WaitGather, WaitMaterials, WaitCraft, WaitGearset, WaitTravel }
+internal enum Phase { Idle, Plan, SwitchForScan, OpenLog, PrepareCraft, LeaveMenu, Navigate, OpenShop, Buy, WaitBuy, WaitGather, WaitMaterials, WaitCraft, WaitGearset, WaitTravel }
 internal sealed record RecipeStatus(RecipeInfo Recipe, bool Complete, bool Eligible, string? Blocked);
 internal sealed record TrainerView(int Level, bool LoggedIn, bool LogReady, int Total, int Completed,
     IReadOnlyList<RecipeStatus> Rows, bool Artisan, bool Nav, bool Gather, bool GatherCompatible,
-    bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History, MaterialReport? Materials = null, int GearCondition = -1, bool ArtisanRepairEnabled = false);
+    bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History, MaterialReport? Materials = null, int GearCondition = -1, bool ArtisanRepairEnabled = false, uint CurrentJob = 0, bool BlacksmithNotebookReady = false);
 
 internal sealed class Trainer(
     GameData data, Integrations ipc, Vendor vendor, CraftingMenu menu, Configuration config, IPlayerState player,
@@ -15,6 +15,11 @@ internal sealed class Trainer(
 {
     private readonly Dictionary<uint,string> blocked = new();
     private readonly HashSet<uint> notSold = [];
+    private readonly HashSet<(uint Item, uint Npc, uint Shop, uint Zone)> rejectedShops = [];
+    private readonly Dictionary<uint, ShopRoute?> shopRoutes = [];
+    private IReadOnlyList<ShopTeleport> shopTeleports = [];
+    private DateTime nextTeleportScan;
+    private bool nativeTravel;
     private readonly HashSet<uint> failedGather = [];
     private readonly Dictionary<uint, int> gatherFailures = [];
     private readonly HashSet<uint> retriedCrafts = [];
@@ -46,6 +51,7 @@ internal sealed class Trainer(
     private int xpRepeats, beforeXp, beforeLevel;
     private bool wasComplete;
     private bool repeatRoot;
+    private bool needsBlacksmithScan;
     private int before;
     private string status = "Ready to start. ForgePath will open the crafting log as needed.";
     private int level;
@@ -127,14 +133,15 @@ internal sealed class Trainer(
         if (data.Level == 0) { Say("Unlock Blacksmith at the guild first."); return; }
         if (ipc.ArtisanBusy || ipc.ArtisanStopped) { Say("Artisan is already busy or externally stopped. Finish/resume its work first."); return; }
         Refresh();
-        blocked.Clear(); notSold.Clear(); failedGather.Clear(); gatherFailures.Clear(); retriedCrafts.Clear(); gearsets.Clear(); gatherBatch.Clear(); history.Clear(); spent = 0; xpRepeats = 0;
+        blocked.Clear(); notSold.Clear(); rejectedShops.Clear(); shopRoutes.Clear(); nextTeleportScan = DateTime.MinValue; failedGather.Clear(); gatherFailures.Clear(); retriedCrafts.Clear(); gearsets.Clear(); gatherBatch.Clear(); history.Clear(); spent = 0; xpRepeats = 0;
         inspectedRecipe = lastMaterialRecipe = null; materialReport = pendingMaterialReport = waitingMaterialReport = null;
         gatherableCache.Clear();
         root = recipeId is uint id ? data.Recipes.FirstOrDefault(r => r.Id == id) : null;
         singleRecipe = recipeId.HasValue;
-        if (singleRecipe && (root == null || data.Complete(root.Id) || (View.LogReady && !data.Eligible(root))))
+        if (singleRecipe && (root == null || data.Complete(root.Id) || root.Level > data.Level))
         { root = null; Say("Select an unlocked, unfinished recipe."); return; }
         repeatRoot = false;
+        needsBlacksmithScan = true;
         contentId = player.ContentId;
         Running = true; Paused = false;
         phase = Phase.Plan;
@@ -175,7 +182,7 @@ internal sealed class Trainer(
         Say($"Skipped {name}.");
         Publish();
     }
-    public void ClearBlocked() { blocked.Clear(); notSold.Clear(); failedGather.Clear(); gatherFailures.Clear(); retriedCrafts.Clear(); gearsets.Clear(); gatherableCache.Clear(); if (Running && phase == Phase.WaitMaterials) waitingExternalOnly = true; Refresh(); Say("Cleared session skips and material retries."); Publish(); }
+    public void ClearBlocked() { blocked.Clear(); notSold.Clear(); rejectedShops.Clear(); shopRoutes.Clear(); nextTeleportScan = DateTime.MinValue; failedGather.Clear(); gatherFailures.Clear(); retriedCrafts.Clear(); gearsets.Clear(); gatherableCache.Clear(); if (Running && phase == Phase.WaitMaterials) waitingExternalOnly = true; Refresh(); Say("Cleared session skips and material retries."); Publish(); }
 
     private void Say(string message)
     {
@@ -196,6 +203,7 @@ internal sealed class Trainer(
         if (ownsArtisan) Try(ipc.StopArtisan, "Artisan endurance");
         Try(vendor.Close, "supplier shop");
         ownsNav = ownsGather = ownsArtisan = ownsTravel = false;
+        nativeTravel = false;
     }
     private void BlockRoot(string why, bool forceSkip = false)
     {
@@ -245,6 +253,7 @@ internal sealed class Trainer(
             switch (phase)
             {
                 case Phase.Plan: Plan(); break;
+                case Phase.SwitchForScan: SwitchForScan(now); break;
                 case Phase.OpenLog: OpenLog(now); break;
                 case Phase.PrepareCraft: PrepareCraft(now); break;
                 case Phase.LeaveMenu: LeaveMenu(now); break;
@@ -267,9 +276,25 @@ internal sealed class Trainer(
         }
     }
 
-    private bool VendorReachable => config.AutoBuy && ipc.NavLoaded &&
-        (client.TerritoryType == vendor.Zone || (config.UseLifestream && ipc.TravelLoaded));
-    private bool CanBuy(uint id) => VendorReachable && data.VendorItems.Contains(id) && !notSold.Contains(id);
+    private long ShoppingBudget => Math.Max(0, Math.Min((long)data.Gil, config.GilBudget - spent));
+    private bool VendorReachable => config.AutoBuy && ipc.NavLoaded && ShoppingBudget > 0;
+    private void RefreshShopRoutes()
+    {
+        shopRoutes.Clear();
+        if (!config.AutoTeleportToShops) { shopTeleports = []; return; }
+        if (DateTime.UtcNow < nextTeleportScan) return;
+        nextTeleportScan = DateTime.UtcNow.AddSeconds(15);
+        shopTeleports = data.ShopTeleports();
+    }
+    private ShopRoute? RouteFor(uint itemId)
+    {
+        if (!VendorReachable || notSold.Contains(itemId)) return null;
+        if (!shopRoutes.TryGetValue(itemId, out var route))
+            shopRoutes[itemId] = route = vendor.FindRoute(itemId, rejectedShops,
+                config.AutoTeleportToShops ? shopTeleports : [], config.UseLifestream && ipc.TravelLoaded, ShoppingBudget);
+        return route;
+    }
+    private bool CanBuy(uint id) => RouteFor(id) != null;
     private bool IsGatherable(uint id)
     {
         if (gatherableCache.TryGetValue(id, out bool value)) return value;
@@ -309,8 +334,26 @@ internal sealed class Trainer(
 
     private void Plan()
     {
-        vendor.Close();
+        vendor.ClearRoute();
+        RefreshShopRoutes();
         gearsets.Clear();
+        if (needsBlacksmithScan || root == null)
+        {
+            needsBlacksmithScan = true;
+            if (!data.IsBlacksmith)
+            {
+                SetPhase(Phase.SwitchForScan, 25);
+                Say("Switching to Blacksmith before scanning your crafting log.");
+                return;
+            }
+            if (!menu.ReadyForJob(GameData.BlacksmithJob))
+            {
+                SetPhase(Phase.OpenLog, 25);
+                Say("Opening the Blacksmith crafting notebook before scanning recipes.");
+                return;
+            }
+            needsBlacksmithScan = false;
+        }
         if (!data.LogReady)
         {
             SetPhase(Phase.OpenLog, 25);
@@ -323,6 +366,8 @@ internal sealed class Trainer(
             root = null;
             if (singleRecipe) { Stop("Selected recipe completed."); return; }
             nextScan = DateTime.MinValue;
+            needsBlacksmithScan = true;
+            return;
         }
         if (singleRecipe && root != null && !data.Eligible(root))
         { BlockRoot("Selected recipe is not unlocked or is above your current level."); return; }
@@ -339,17 +384,21 @@ internal sealed class Trainer(
             if (root == null && config.RepeatForExperience && data.Level < 100 && xpRepeats < config.MaxXpRepeats)
             {
                 // Only when no unblocked first-time recipe is currently eligible. Prefer runnable repeat crafts.
-                root = data.Recipes.Where(r => r.Level >= config.MinRecipeLevel && r.Level <= config.MaxRecipeLevel &&
-                    data.Eligible(r) && data.Complete(r.Id) && !blocked.ContainsKey(r.Id) && r.Level >= data.Level - 10)
-                    .OrderByDescending(r => r.Level).ThenBy(r => r.Id)
-                    .FirstOrDefault(r => planner.Next(r).Kind != StepKind.Blocked);
+                root = QueueSelection.Repeat(data.Recipes.Where(r => r.Level >= config.MinRecipeLevel && r.Level <= config.MaxRecipeLevel &&
+                    data.Eligible(r) && data.Complete(r.Id) && !blocked.ContainsKey(r.Id)), planner, config.WaitForMissingMaterials);
                 repeatRoot = root != null;
             }
             if (root == null)
             {
-                Stop(blocked.Count > 0
-                    ? "No runnable recipes remain. Check blocked reasons and unlocks, then restart."
-                    : "No eligible unfinished recipes. Unlock more recipes or enable optional repeat XP crafting.");
+                var inRange = data.Recipes.Where(r => r.Level >= config.MinRecipeLevel && r.Level <= config.MaxRecipeLevel && r.Level <= data.Level).ToArray();
+                var unlocked = inRange.Where(data.Eligible).ToArray();
+                int done = unlocked.Count(r => data.Complete(r.Id));
+                string detail = $"Blacksmith Lv. {data.Level}: {inRange.Length} recipes in your level range, {unlocked.Length} unlocked, {done} completed, {blocked.Count} session skips.";
+                string tip = !config.RepeatForExperience ? "Enable XP repeats to level past completed recipes." :
+                    xpRepeats >= config.MaxXpRepeats ? "XP repeat cap reached. Increase the cap or start a new session." :
+                    unlocked.Length == 0 ? "No unlocked recipes detected after opening the Blacksmith tab. Check recipe level filters and send the Activity log." :
+                    "No obtainable repeat recipe. Check Materials, unlocks and source settings.";
+                Stop($"{detail} {tip}");
                 return;
             }
             lastMaterialRecipe = root;
@@ -390,19 +439,18 @@ internal sealed class Trainer(
             case StepKind.Craft:
                 var recipe = pending.Recipe!;
                 if (data.CurrentJob == recipe.Job) { phase = Phase.Plan; return; }
-                int gearset = data.ResolveGearset(recipe.Job, config.GearsetFor(recipe.Job));
-                if (gearset is < 1 or > 100)
-                { Pause($"No saved {JobName(recipe.Job)} gearset found. Save one or switch manually, then resume."); return; }
-                desiredJob = recipe.Job;
-                commands.ProcessCommand($"/gearset change {gearset}");
-                SetPhase(Phase.WaitGearset, 15);
-                Say($"Switching to {JobName(recipe.Job)} gearset #{gearset}.");
+                SwitchJob(recipe.Job);
                 return;
             case StepKind.Buy:
                 if (pending.Material is { } material && data.Count(material.ItemId) >= pending.InventoryTarget)
                 { phase = Phase.Plan; return; }
+                if (pending.Material is not { } required) { BlockRoot("Purchase material lost."); return; }
+                shopRoutes.Clear();
+                var route = RouteFor(required.ItemId);
+                if (route == null) { phase = Phase.Plan; return; }
+                vendor.Select(route);
                 SetPhase(Phase.Navigate, 110);
-                Say(pending.Message);
+                Say($"{pending.Message} Visiting {vendor.CurrentName}.");
                 return;
             case StepKind.Gather:
                 if (pending.Material is not { } gather) { BlockRoot("Gather target lost."); return; }
@@ -466,15 +514,36 @@ internal sealed class Trainer(
             ConditionFlag.ExecutingGatheringAction, ConditionFlag.OccupiedInEvent, ConditionFlag.Casting,
             ConditionFlag.OccupiedInQuestEvent, ConditionFlag.Unconscious);
 
+    private void SwitchForScan(DateTime now)
+    {
+        if (now >= deadline) { Pause("Could not leave the previous job/menu. Close any dialogue, then Resume."); return; }
+        if (data.IsBlacksmith) { phase = Phase.Plan; return; }
+        if (!LeaveCraftingMenu()) return;
+        SwitchJob(GameData.BlacksmithJob);
+    }
+
+    private void SwitchJob(uint job)
+    {
+        int gearset = data.ResolveGearset(job, config.GearsetFor(job));
+        if (gearset is < 1 or > 100)
+        { Pause($"No saved {JobName(job)} gearset found. Save one or switch manually, then Resume."); return; }
+        desiredJob = job;
+        commands.ProcessCommand($"/gearset change {gearset}");
+        SetPhase(Phase.WaitGearset, 15);
+        Say($"Switching to {JobName(job)} gearset #{gearset}.");
+    }
+
     private void OpenLog(DateTime now)
     {
-        switch (handoff.Poll(now, SafeToOpenMenu(), data.LogReady))
+        bool scan = needsBlacksmithScan || root == null;
+        uint? anchor = scan ? data.Recipes.FirstOrDefault(r => r.Level <= data.Level)?.Id : root?.Id;
+        switch (handoff.Poll(now, SafeToOpenMenu(), scan ? menu.ReadyForJob(GameData.BlacksmithJob) : data.LogReady))
         {
-            case MenuAction.Open: menu.Open(); break;
+            case MenuAction.Open: menu.Open(anchor); break;
             case MenuAction.Ready:
                 Refresh();
                 phase = Phase.Plan;
-                Say("Crafting log loaded. Continuing queue.");
+                Say(scan ? "Blacksmith crafting notebook loaded. Scanning unlocked recipes." : "Crafting log loaded. Continuing queue.");
                 break;
             case MenuAction.TimedOut:
                 Pause("Crafting log did not load automatically. Check for an open dialog or game restriction, then Resume.");
@@ -502,7 +571,8 @@ internal sealed class Trainer(
                 return;
             case MenuAction.Ready:
                 // Player inventory/unlocks may have changed while the menu was loading.
-                if (!data.Eligible(recipe) || MissingIngredients(recipe) ||
+                if (!data.EligibleNow(recipe)) { BlockRoot($"Game reports {recipe.Name} locked on {JobName(recipe.Job)}. Check its recipe requirements."); return; }
+                if (MissingIngredients(recipe) ||
                     (root?.Id == recipe.Id && !repeatRoot && data.Complete(recipe.Id)))
                 { phase = Phase.Plan; return; }
                 int conditionPercent = data.GearCondition;
@@ -519,60 +589,82 @@ internal sealed class Trainer(
         }
     }
 
+    private void RejectVendor(string why)
+    {
+        if (pending?.Material is { } material && vendor.Route is { } route)
+        {
+            var offer = route.Offer;
+            rejectedShops.Add((material.ItemId, offer.NpcId, offer.ShopId, offer.Territory));
+            if (rejectedShops.Count(x => x.Item == material.ItemId) >= 8) notSold.Add(material.ItemId);
+        }
+        StopOwned();
+        vendor.ClearRoute();
+        shopRoutes.Clear();
+        Say($"{why} Trying another gil shop, gathering or crafting.");
+        phase = Phase.Plan;
+    }
+
     private void Navigate(DateTime now)
     {
+        if (vendor.Route is not { } route) { phase = Phase.Plan; return; }
         if (client.TerritoryType != vendor.Zone)
         {
-            // vnavmesh paths within a territory, not across loading screens.
-            // Optional Lifestream handles the city teleport/aethernet; no world travel.
-            if (!config.UseLifestream || !ipc.TravelLoaded)
+            if (ipc.NavBusy || (ipc.TravelLoaded && ipc.TravelBusy))
+            { Pause("Another navigation/travel job is active. Finish it and resume."); return; }
+            if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent, ConditionFlag.Casting)) return;
+            if (route.Teleport is { } teleport)
             {
-                Pause("Travel to Limsa Lominsa Upper Decks (The Aftcastle aethernet shard), then Resume. vnavmesh will walk to Smydhaemr.");
+                if (!data.TeleportToShop(teleport, Math.Max(0, ShoppingBudget - route.Offer.Price), config.MaxShopTeleportFee, out uint fee))
+                { RejectVendor("Shop teleport unavailable or exceeds your gil limit."); return; }
+                spent += fee; // conservative reservation of the displayed live fare
+                nativeTravel = true;
+                travelDestination = teleport.Territory;
+                SetPhase(Phase.WaitTravel, 90);
+                Say($"Teleporting to {vendor.CurrentName}'s zone ({fee:N0} gil).");
                 return;
             }
-            if (ipc.TravelBusy || ipc.NavBusy)
-            { Pause("Lifestream or vnavmesh already has unrelated travel work. Finish it and resume."); return; }
-            if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent)) return;
+            if (!route.Lifestream || !config.UseLifestream || !ipc.TravelLoaded)
+            { RejectVendor("Vendor territory is not reachable."); return; }
             travelDestination = client.TerritoryType == 129 ? 128u : 129u;
             ownsTravel = true;
             ipc.Travel(travelDestination == 128 ? "Aftcastle" : "tp Limsa Lominsa");
             SetPhase(Phase.WaitTravel, 150);
-            Say(travelDestination == 128 ? "Taking the Aftcastle aethernet shard." : "Teleporting to Limsa Lominsa (teleport fees are separate).");
+            Say(travelDestination == 128 ? "Taking the Aftcastle aethernet shard." : "Traveling to Limsa Lominsa with Lifestream.");
             return;
         }
         if (vendor.InRange)
         {
             if (ownsNav) ipc.StopNav();
             ownsNav = false;
-            if (vendor.Capture()) { /* capture is saved through the configuration button */ }
             vendor.Interact();
             SetPhase(Phase.OpenShop, 15);
-            Say("Opening Smydhaemr's guild shop.");
+            Say($"Opening {vendor.CurrentName}'s gil shop.");
             return;
         }
-        if (now >= deadline) { BlockRoot("Guild supplier path timed out."); return; }
-        if (!ipc.NavLoaded) { BlockRoot("vnavmesh unloaded."); return; }
+        if (now >= deadline) { RejectVendor("Vendor path timed out."); return; }
+        if (!ipc.NavLoaded) { RejectVendor("vnavmesh unloaded."); return; }
         if (!ipc.NavReady) { status = "Waiting for vnavmesh to build the current map."; return; }
         if (ownsNav)
         {
             if (!ipc.NavBusy && now - started > TimeSpan.FromSeconds(4))
-                BlockRoot("vnavmesh stopped before reaching the supplier. Move closer or capture the supplier position.");
+                RejectVendor("vnavmesh stopped before reaching the selected vendor.");
             return;
         }
-        if (ipc.NavBusy) { Stop("vnavmesh already has an unrelated path."); return; }
+        if (ipc.NavBusy) { Pause("vnavmesh already has an unrelated path."); return; }
         if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent)) return;
-        if (vendor.Position is not { } position)
-        { Pause("Supplier location not in game data. Stand near Smydhaemr, click Capture supplier, then Resume."); return; }
+        if (vendor.Position is not { } position) { RejectVendor("Vendor location unavailable."); return; }
         ownsNav = true;
-        if (!ipc.MoveNear(position)) { BlockRoot("vnavmesh could not start the supplier route."); return; }
+        if (!ipc.MoveNear(position)) { RejectVendor("vnavmesh could not start the vendor route."); return; }
         started = now;
-        Say("Walking to Blacksmiths' Guild supplier with vnavmesh.");
+        Say($"Walking to {vendor.CurrentName} with vnavmesh.");
     }
     private void OpenShop(DateTime now)
     {
         if (vendor.Ready) { SetPhase(Phase.Buy, 15); return; }
-        if (now >= deadline) BlockRoot("Guild shop did not open or could not be safely identified.");
+        vendor.SelectKnownShopMenu();
+        if (now >= deadline) RejectVendor("Gil shop did not open or could not be verified.");
     }
+
     private void Buy(DateTime now)
     {
         if (pending?.Material is not { } material) { BlockRoot("No pending purchase."); return; }
@@ -583,17 +675,13 @@ internal sealed class Trainer(
         if (result.Pending && now < deadline) return;
         if (result.NotSold)
         {
-            notSold.Add(material.ItemId); vendor.Close();
-            phase = Phase.Plan; Say($"{material.Name} not listed at supplier. Trying other sources."); return;
+            RejectVendor($"{material.Name} not listed at {vendor.CurrentName}."); return;
         }
         if (!result.Submitted)
         {
             if (result.Message.Contains("budget", StringComparison.OrdinalIgnoreCase))
             {
-                notSold.Add(material.ItemId);
-                vendor.Close(); phase = Phase.Plan;
-                Say($"{material.Name}: {result.Message} Trying other material sources.");
-                return;
+                RejectVendor($"{material.Name}: {result.Message}"); return;
             }
             BlockRoot(result.Message); return;
         }
@@ -741,6 +829,13 @@ internal sealed class Trainer(
     }
     private void WaitTravel(DateTime now)
     {
+        if (nativeTravel)
+        {
+            if (client.TerritoryType == travelDestination && !condition.Any(ConditionFlag.Casting, ConditionFlag.BetweenAreas, ConditionFlag.BetweenAreas51))
+            { nativeTravel = false; SetPhase(Phase.Navigate, 110); return; }
+            if (now >= deadline) RejectVendor("Teleport did not reach the vendor territory.");
+            return;
+        }
         if (!ipc.TravelLoaded) { Pause("Lifestream unloaded during travel. Travel manually and resume."); return; }
         if (client.TerritoryType == travelDestination && !ipc.TravelBusy)
         {
@@ -750,7 +845,7 @@ internal sealed class Trainer(
         }
         if (now >= deadline || (!ipc.TravelBusy && now - started > TimeSpan.FromSeconds(20)))
         {
-            Pause("Travel did not arrive at the intended zone. Check attunement or travel manually to The Aftcastle, then resume.");
+            RejectVendor("Lifestream did not arrive at the vendor territory.");
         }
     }
     private void WaitGearset(DateTime now)
@@ -762,7 +857,7 @@ internal sealed class Trainer(
     internal static string JobName(uint job) => job switch
     {
         8 => "Carpenter", 9 => "Blacksmith", 10 => "Armorer", 11 => "Goldsmith",
-        12 => "Leatherworker", 13 => "Weaver", 14 => "Alchemist", 15 => "Culinarian", _ => "Crafter"
+        12 => "Leatherworker", 13 => "Weaver", 14 => "Alchemist", 15 => "Culinarian", 16 => "Miner", 17 => "Botanist", 18 => "Fisher", _ => "Other job"
     };
 
     private void Refresh()
@@ -770,6 +865,7 @@ internal sealed class Trainer(
         if (!player.IsLoaded || !client.IsLoggedIn || condition.Any(ConditionFlag.BetweenAreas,ConditionFlag.BetweenAreas51))
         { level = 0; rows = []; if (!client.IsLoggedIn) { materialReport = null; inspectedRecipe = lastMaterialRecipe = null; } return; }
         level = data.Level;
+        if (!condition.Any(ConditionFlag.Casting, ConditionFlag.OccupiedInEvent)) RefreshShopRoutes();
         gatherableCache.Clear();
         gearsets.Clear();
         gearCondition = data.GearCondition;
@@ -783,6 +879,6 @@ internal sealed class Trainer(
         bool logReady = player.IsLoaded && client.IsLoggedIn && data.LogReady;
         View = new TrainerView(level, player.IsLoaded && client.IsLoggedIn, logReady, rows.Count,
             rows.Count(r => r.Complete), rows, ipc.ArtisanLoaded, ipc.NavLoaded, ipc.GatherLoaded, ipc.GatherCompatible,
-            Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray(), materialReport, gearCondition, repairEnabled);
+            Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray(), materialReport, gearCondition, repairEnabled, data.CurrentJob, menu.ReadyForJob(GameData.BlacksmithJob));
     }
 }

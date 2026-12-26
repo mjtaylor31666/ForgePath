@@ -20,6 +20,14 @@ internal unsafe sealed class CraftingMenu(IGameGui gui)
     public bool Visible => IsVisible("RecipeNote");
     public bool SynthesisActive => IsVisible("Synthesis") || IsVisible("SynthesisSimple");
 
+    public bool ReadyForJob(uint job)
+    {
+        var agent = AgentRecipeNote.Instance();
+        var note = RecipeNote.Instance();
+        return job is >= 8 and <= 15 && Visible && Addon->IsReady && agent != null &&
+            agent->SelectedCraftType == job - 8 && note != null && note->IsRecipeListReady && note->RecipeList != null;
+    }
+
     public bool ReadyFor(uint recipeId)
     {
         var addon = Addon;

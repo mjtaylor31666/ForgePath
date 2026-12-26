@@ -139,3 +139,15 @@ public sealed class Planner
         finally { chain.Remove(recipe.Id); }
     }
 }
+
+public static class QueueSelection
+{
+    public static RecipeInfo? Repeat(IEnumerable<RecipeInfo> candidates, Planner planner, bool allowRecovery)
+    {
+        var ordered = candidates.OrderByDescending(r => r.Level).ThenBy(r => r.Id).ToArray();
+        // Don't arbitrarily discard lower-level recipes if nothing nearer is obtainable.
+        var viable = ordered.FirstOrDefault(r => planner.Next(r).Kind != StepKind.Blocked);
+        if (viable != null || !allowRecovery) return viable;
+        return ordered.FirstOrDefault(r => planner.NextRecovery(r).Kind != StepKind.Blocked) ?? ordered.FirstOrDefault();
+    }
+}

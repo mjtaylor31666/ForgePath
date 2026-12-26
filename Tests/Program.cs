@@ -83,6 +83,27 @@ Check(P([blade,ingot], new() { [11] = 1, [12] = 3 }).NextRecovery(blade).Recipe?
 Check(P([blade,cross], new() { [11] = 1, [15] = 1 }).NextRecovery(blade).Recipe?.Job == 8,
     "Recovery uses another eligible crafting job");
 Check(P([loopA,loopB]).NextRecovery(loopA).Kind == StepKind.Blocked, "Recovery still rejects cycles");
+// Startup regression: an XP repeat can be below the old ten-level window,
+ // and missing materials must not make the trainer silently end.
+var oldRecipe = new RecipeInfo(88, "low level repeat", 2, 400, 1, [N(90,1)]);
+var newerRecipe = new RecipeInfo(89, "near-level repeat", 28, 401, 1, [N(91,1)]);
+Check(QueueSelection.Repeat([newerRecipe,oldRecipe], P([oldRecipe,newerRecipe], new(){[90]=1}), true)?.Id == 88,
+    "Find a viable lower-level XP recipe instead of ending session");
+Check(QueueSelection.Repeat([newerRecipe], P([newerRecipe]), true)?.Id == 89,
+    "Keep an XP recipe queued for material recovery when no complete route exists");
+Check(QueueSelection.Repeat([newerRecipe], P([newerRecipe]), false) == null,
+    "Respect disabling manual-material recovery for blocked repeats");
+var localOffer = new ShopOffer(12, 100, 262144, 128, new System.Numerics.Vector3(1,2,3), "Local", "Buy", 20);
+var farOffer = localOffer with { NpcId = 101, Territory = 200, Price = 10 };
+var remote = new ShopRoute(farOffer, new ShopTeleport(5, 0, 200, 50), 100);
+var nearby = new ShopRoute(localOffer, null, 10);
+Check(ShopSelection.Choose([remote,nearby], 100, 100)?.Offer.NpcId == 100,
+    "Prefer reachable local NPC gil shop over paid teleport");
+Check(ShopSelection.Choose([remote], 59, 100) == null,
+    "Shop travel and item must fit the remaining gil budget");
+Check(ShopSelection.Choose([remote], 60, 100)?.Offer.NpcId == 101,
+    "Select attuned remote gil shop when affordable");
+Check(ShopSelection.Choose([nearby], 100, 19) == null, "Respect maximum unit price for vendor routing");
 var t = DateTime.UnixEpoch;
 var handoff = new MenuHandoff();
 handoff.Begin(t, TimeSpan.FromSeconds(25));

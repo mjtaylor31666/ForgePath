@@ -95,7 +95,7 @@ internal unsafe sealed class MarketBoard : IDisposable
         if (b->Callback == null || b->OwnerAddon != &addon->AtkUnitBase) return false;
         input->SetText(name);
         b->SelectionStart = b->SelectionEnd = b->CursorPos = name.Length;
-        if (b->RawString.StringPtr == null || b->EvaluatedString.StringPtr == null) return false;
+        if (!b->RawString.StringPtr.HasValue || !b->EvaluatedString.StringPtr.HasValue) return false;
         b->Callback(&addon->AtkUnitBase, InputCallbackType.TextChanged, b->RawString.StringPtr, b->EvaluatedString.StringPtr, b->CallbackEventKind);
         b->Callback(&addon->AtkUnitBase, InputCallbackType.Enter, b->RawString.StringPtr, b->EvaluatedString.StringPtr, b->CallbackEventKind);
         return true;

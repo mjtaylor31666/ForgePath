@@ -129,7 +129,16 @@ internal sealed class Integrations(IDalamudPluginInterface pi)
         return value.TryGetProperty("active", out var active) && active.ValueKind == JsonValueKind.True &&
             value.TryGetProperty("runId", out var id) && id.GetString() == gatherRunId;
     }
-    public bool GatherActive => gatherRunId != null ? PublicRunActive() : legacyRun && LegacyGatherActive;
+    private bool LegacyAutoGatherEnabled()
+    {
+        var t = Bridge?.Assembly.GetType("GatherBuddy.GatherBuddy");
+        var auto = t?.GetProperty("AutoGather", PublicStatic)?.GetValue(null)
+            ?? t?.GetField("AutoGather", PublicStatic)?.GetValue(null);
+        if (auto == null) throw new InvalidOperationException("Cannot inspect GBR AutoGather state in this version.");
+        return auto.GetType().GetProperty("Enabled")?.GetValue(auto) is true;
+    }
+    public bool GatherActive => gatherRunId != null ? PublicRunActive() :
+        legacyRun && LegacyGatherActive && LegacyAutoGatherEnabled();
     public bool CanGatherItem(uint itemId, bool knownInGameData)
     {
         if (!PublicGatherApi) return knownInGameData;
@@ -144,11 +153,7 @@ internal sealed class Integrations(IDalamudPluginInterface pi)
             if (PublicGatherApi) return pi.GetIpcSubscriber<bool>("GatherBuddyReborn.Automation.IsBusy").InvokeFunc();
             if (!LegacyGatherCompatible) return false;
             if (LegacyGatherActive || Bridge?.GetProperty("IsQueueActive", PublicStatic)?.GetValue(null) is true) return true;
-            var t = Bridge?.Assembly.GetType("GatherBuddy.GatherBuddy");
-            var auto = t?.GetProperty("AutoGather", PublicStatic)?.GetValue(null)
-                ?? t?.GetField("AutoGather", PublicStatic)?.GetValue(null);
-            if (auto == null) throw new InvalidOperationException("Cannot inspect GBR AutoGather state in this version.");
-            return auto.GetType().GetProperty("Enabled")?.GetValue(auto) is true;
+            return LegacyAutoGatherEnabled();
         }
     }
     public void StartGather(string listName, IReadOnlyDictionary<uint, int> targets)

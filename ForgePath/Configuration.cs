@@ -6,7 +6,7 @@ namespace ForgePath;
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 0;
+    public int Version { get; set; } = 1;
     public int BlacksmithGearset { get; set; } = 0;
     public bool AutoBuy { get; set; } = true;
     public bool AutoGather { get; set; } = true;
@@ -14,7 +14,7 @@ public sealed class Configuration : IPluginConfiguration
     public bool WaitForMissingMaterials { get; set; } = true;
     public bool SmartQueue { get; set; } = true;
     public int RepairThreshold { get; set; } = 30;
-    public bool AllowOtherCrafts { get; set; } = false;
+    public bool AllowOtherCrafts { get; set; } = true;
     public int[] OtherGearsets { get; set; } = new int[8];
     public int MaxXpRepeats { get; set; } = 50;
     public int GearsetFor(uint job)

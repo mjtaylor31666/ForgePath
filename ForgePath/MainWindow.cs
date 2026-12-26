@@ -339,9 +339,9 @@ internal sealed class MainWindow : Window
         ImGui.TextColored(accent, "QUEUE & LEVELING");
         ImGui.SetNextItemWidth(90);
         int gearset = c.BlacksmithGearset;
-        if (ImGui.InputInt("Blacksmith gearset # (0 = manual)", ref gearset))
+        if (ImGui.InputInt("Blacksmith gearset # (0 = automatic)", ref gearset))
         { c.BlacksmithGearset = Math.Clamp(gearset, 0, 100); changed = true; }
-        ImGui.TextDisabled("Required to switch back automatically after gathering.");
+        ImGui.TextDisabled("Save a Blacksmith gearset; ForgePath can detect it automatically.");
         int min = c.MinRecipeLevel, max = c.MaxRecipeLevel;
         ImGui.SetNextItemWidth(90);
         if (ImGui.InputInt("Minimum recipe level", ref min))
@@ -382,10 +382,10 @@ internal sealed class MainWindow : Window
         ImGui.SetNextItemWidth(125);
         if (ImGui.InputInt("Max gil per item", ref price))
         { c.MaxUnitPrice = Math.Clamp(price, 0, 1_000_000); changed = true; }
-        changed |= Check("Gather with GatherBuddy Reborn when not sold", c.AutoGather, x => c.AutoGather = x);
+        changed |= Check("Gather missing raw materials with GatherBuddy Reborn", c.AutoGather, x => c.AutoGather = x);
         changed |= Check("Batch missing gatherable materials into one list", c.BatchGathering, x => c.BatchGathering = x);
-        changed |= Check("Allow other crafting jobs for required subcrafts", c.AllowOtherCrafts, x => c.AllowOtherCrafts = x);
-        if (c.AllowOtherCrafts && ImGui.TreeNode("Other crafter gearsets"))
+        changed |= Check("Automatically craft missing materials with other crafting jobs", c.AllowOtherCrafts, x => c.AllowOtherCrafts = x);
+        if (c.AllowOtherCrafts && ImGui.TreeNode("Optional crafter gearset overrides"))
         {
             if (c.OtherGearsets == null || c.OtherGearsets.Length != 8)
             { c.OtherGearsets = new int[8]; changed = true; }
@@ -397,11 +397,11 @@ internal sealed class MainWindow : Window
                 if (ImGui.InputInt($"{Trainer.JobName(job)} gearset #", ref set))
                 { c.OtherGearsets[(int)(job-8)] = Math.Clamp(set, 0, 100); changed = true; }
             }
-            ImGui.TextDisabled("0 = do not use this job. Existing job levels and unlocks still apply.");
+            ImGui.TextDisabled("0 = auto-detect a saved gearset. Job levels and unlocks still apply.");
             ImGui.TreePop();
         }
         changed |= Check("Use Lifestream for optional cross-zone travel", c.UseLifestream, x => c.UseLifestream = x);
-        ImGui.TextDisabled("Teleport charges are not part of the vendor budget.");
+        ImGui.TextDisabled("When the supplier is out of reach, gathering and subcrafts take priority. Teleport charges are separate.");
 
         ImGui.Spacing(); ImGui.Separator(); ImGui.Text("Supplier");
         ImGui.Text("Smydhaemr • Limsa Lominsa Upper Decks • X:10.6 Y:15.1");

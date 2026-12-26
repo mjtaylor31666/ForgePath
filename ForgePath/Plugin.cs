@@ -36,6 +36,13 @@ public sealed class Plugin : IDalamudPlugin
     public Plugin()
     {
         Config = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        // Upgrade existing installs to automatic cross-job material crafting.
+        if (Config.Version < 1)
+        {
+            Config.AllowOtherCrafts = true;
+            Config.Version = 1;
+            Save();
+        }
         var game = new GameData(Data, Player);
         trainer = new Trainer(game, new Integrations(PluginInterface),
             new Vendor(game, Config, Client, Objects, Targets, GameGui), new CraftingMenu(GameGui),

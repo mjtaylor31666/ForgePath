@@ -17,6 +17,7 @@ public sealed class Planner
     private readonly Func<uint, bool> canBuy;
     private readonly Func<uint, bool> canGather;
     private readonly Func<RecipeInfo, bool> eligible;
+    private int expansions;
 
     public Planner(IReadOnlyList<RecipeInfo> recipes, Func<uint, int> count, Func<uint, bool> canBuy,
         Func<uint, bool> canGather, Func<RecipeInfo, bool> eligible)
@@ -25,15 +26,29 @@ public sealed class Planner
         this.canGather = canGather; this.eligible = eligible;
     }
 
-    public WorkStep Next(RecipeInfo root) => PlanCraft(root, new HashSet<uint>(), new Dictionary<uint, int>(), 0);
-
-    private WorkStep PlanCraft(RecipeInfo recipe, HashSet<uint> chain, Dictionary<uint, int> reserved, int depth)
+    public WorkStep Next(RecipeInfo root)
     {
-        if (depth > 24 || !chain.Add(recipe.Id))
+        expansions = 0;
+        return PlanCraft(root, new HashSet<uint>(), new Dictionary<uint, int>(), 0, false);
+    }
+
+    // Only when the complete route is blocked: make progress on independently
+    // obtainable materials without spending gil on a known incomplete route.
+    public WorkStep NextRecovery(RecipeInfo root)
+    {
+        var full = Next(root);
+        expansions = 0;
+        return full.Kind != StepKind.Blocked ? full :
+            PlanCraft(root, new HashSet<uint>(), new Dictionary<uint, int>(), 0, true);
+    }
+
+    private WorkStep PlanCraft(RecipeInfo recipe, HashSet<uint> chain, Dictionary<uint, int> reserved, int depth, bool recoverPartial)
+    {
+        if (++expansions > 512 || depth > 24 || !chain.Add(recipe.Id))
             return WorkStep.Block($"Circular or excessive subcraft chain at {recipe.Name}.");
         try
         {
-            if (!eligible(recipe)) return WorkStep.Block($"{recipe.Name} is locked or above your Blacksmith level.");
+            if (!eligible(recipe)) return WorkStep.Block($"{recipe.Name} is locked or above the crafting job level or lacks a usable gearset.");
             var needs = recipe.Ingredients.GroupBy(x => x.ItemId)
                 .Select(g => new Need(g.Key, g.First().Name, g.Sum(x => x.Amount))).ToArray();
             // Protect other ingredients already available for the parent while a subcraft is planned.
@@ -45,6 +60,13 @@ public sealed class Planner
             }
             var blocked = new List<string>();
             WorkStep? nextAction = null;
+            WorkStep? recoveryAction = null;
+            void Consider(WorkStep action)
+            {
+                nextAction ??= action;
+                if (action.Kind is StepKind.Gather or StepKind.Craft)
+                    recoveryAction ??= action;
+            }
             foreach (var need in needs)
             {
                 int stock = Math.Max(0, count(need.ItemId) - reserved.GetValueOrDefault(need.ItemId));
@@ -54,39 +76,63 @@ public sealed class Planner
 
                 if (canBuy(need.ItemId))
                 {
-                    nextAction ??= new(StepKind.Buy, null, need, Math.Min(99, shortage), $"Buy {shortage} × {need.Name}.", target);
-                    continue;
+                    Consider(new(StepKind.Buy, null, need, Math.Min(99, shortage), $"Buy {shortage} × {need.Name}.", target));
+                    if (!recoverPartial) continue;
+                    // With a blocked root, prefer a free gathering route when present.
                 }
                 if (canGather(need.ItemId))
                 {
                     // GBR gather lists use absolute inventory target, not the deficit.
-                    nextAction ??= new(StepKind.Gather, null, need, target, $"Gather {shortage} × {need.Name}.", target);
+                    Consider(new(StepKind.Gather, null, need, target, $"Gather {shortage} × {need.Name}.", target));
                     continue;
                 }
 
                 WorkStep? childAction = null;
                 var childErrors = new List<string>();
-                foreach (var sub in byResult[need.ItemId].Where(eligible)
-                             .OrderByDescending(x => x.Yield).ThenBy(x => x.Level))
+                var alternatives = byResult[need.ItemId].Where(eligible)
+                    .OrderByDescending(x => x.Yield).ThenBy(x => x.Level).ThenBy(x => x.Id).ToArray();
+                foreach (var sub in alternatives)
                 {
                     if (chain.Contains(sub.Id)) continue;
                     // Don't reserve material that is the output of this subcraft.
                     var subReserved = new Dictionary<uint, int>(available);
                     subReserved[need.ItemId] = reserved.GetValueOrDefault(need.ItemId);
-                    var next = PlanCraft(sub, chain, subReserved, depth + 1);
+                    var next = PlanCraft(sub, chain, subReserved, depth + 1, false);
                     if (next.Kind != StepKind.Blocked) { childAction = next; break; }
                     childErrors.Add(next.Message);
                 }
                 if (childAction != null)
                 {
-                    nextAction ??= childAction;
-                    continue;
+                    Consider(childAction);
+                    // If a fully feasible child starts with a purchase, its other
+                    // freely obtainable dependencies may still be recovered.
+                    if (!recoverPartial || childAction.Kind != StepKind.Buy) continue;
                 }
-                blocked.Add($"{need.Name}: need {need.Amount}, have {stock}; no enabled vendor, gathering, or Blacksmith subcraft source.");
+                if (recoverPartial)
+                {
+                    foreach (var sub in alternatives)
+                    {
+                        if (chain.Contains(sub.Id)) continue;
+                        var subReserved = new Dictionary<uint, int>(available);
+                        subReserved[need.ItemId] = reserved.GetValueOrDefault(need.ItemId);
+                        var next = PlanCraft(sub, chain, subReserved, depth + 1, true);
+                        if (next.Kind is StepKind.Gather or StepKind.Craft)
+                        {
+                            recoveryAction ??= next;
+                            break;
+                        }
+                    }
+                }
+                if (childAction != null || canBuy(need.ItemId)) continue;
+                // A partial child is not a complete source: retain the blocker.
+                blocked.Add($"{need.Name}: need {need.Amount}, have {stock}; no enabled vendor, gathering, or eligible subcraft source.");
                 blocked.AddRange(childErrors);
             }
-            // Do not spend gil/gather for a recipe with a known impossible ingredient.
-            if (blocked.Count > 0) return WorkStep.Block(string.Join(" | ", blocked.Distinct()));
+            // Strict planning never spends or gathers for a known impossible recipe.
+            // Recovery may gather or synthesize independently available materials.
+            if (blocked.Count > 0) return recoverPartial && recoveryAction != null
+                ? recoveryAction : WorkStep.Block(string.Join(" | ", blocked.Distinct()));
+            if (recoverPartial && recoveryAction != null) return recoveryAction;
             if (nextAction != null) return nextAction;
             return new(StepKind.Craft, recipe, null, 1, $"Craft {recipe.Name} × 1.");
         }

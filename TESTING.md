@@ -18,7 +18,7 @@
 2a. Queue at least three inexpensive eligible recipes. Verify that after Artisan finishes and closes the crafting window, ForgePath opens the exact next recipe without a manual keypress and dispatches it once the menu is ready. Repeat after a subcraft, supplier purchase and GBR gathering task. Verify pause/stop prevent additional requests, and a blocked menu pauses after 25 seconds.
 3. Select an unfinished recipe missing a low-tier item sold by Smydhaemr. Start within the Upper Decks, verify navigation targets the actual guild supplier. Confirm exactly the shortage is purchased, then the inventory is rechecked. Repeat with a zero budget and with an unrelated shop open; no purchase should be submitted.
 4. Try a gatherable ingredient not sold by the supplier. Confirm GBR's temporary list contains the correct item and inventory target; existing lists restore on stop or completion. Check return to the Blacksmith gearset and craft only when inventory has increased enough.
-5. Try a missing Blacksmith-made intermediate. Verify child recipe first, then parent. Enable another job only with a valid gearset and sufficient level; verify the job switch and child output, then the Blacksmith root.
+5. Try a missing Blacksmith-made intermediate. Verify child recipe first, then parent. Use another job only with a valid saved gearset and sufficient level; verify the job switch and child output, then the Blacksmith root.
 6. Test skip, pause/resume and end session during each phase. Confirm no new work is dispatched after pausing and that spending and skips are preserved on resume. In-flight external actions may finish.
 7. Test with no dependency installed, incompatible GBR version, locked gathering node, full inventory, Artisan already busy, missing recipe unlock, combat and a zone transition. Confirm clear status and no repeated blind retries.
 8. With manual travel, verify pause outside Upper Decks and resume at Aftcastle. If optional Lifestream is enabled, verify the Limsa/Aftcastle route and no world changes.
@@ -33,3 +33,10 @@
 - Test smart queue with several eligible recipes, then disable it and compare level-priority order.
 - Enable Artisan repair from Settings on an idle Artisan; verify its persistent repair settings and test with an eligible repair source. Check low-condition warning and clear failure status if repairs are unavailable.
 - Verify the redesigned navigation rail, table scrolling, progress indicators and control access at normal and larger game UI scales.
+
+## v0.2.1 live checks
+- Leave gearset overrides at zero. Select a Blacksmith recipe needing a missing lumber/cloth/leather intermediate from an unlocked crafter with a saved gearset. Gather the child's raw inputs, confirm job switch and Artisan synthesis, and verify return to Blacksmith and completion of the original root.
+- Repeat with multiple required intermediate units, a recipe requiring a sibling raw item, and a manual-only ingredient. Verify the queue obtains available ingredients before waiting; no vendor purchases for a known incomplete root.
+- Interrupt GBR before its targets arrive. Verify one isolated retry, then alternative source or manual hold instead of unlimited retry. Supply a nested intermediate manually while the log is closed; verify automatic reopening and resumption.
+- Start outside Limsa with Lifestream disabled and a missing gatherable vendor item; verify gathering rather than a forced travel pause. Vendor-only items must remain listed.
+- Test incorrect or absent gearsets, locked subcrafts, low levels, and a failed Artisan craft consuming ingredients. Verify job-matching sets only, bounded retry, and clear failure/status.

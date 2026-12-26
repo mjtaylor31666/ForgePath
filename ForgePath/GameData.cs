@@ -2,6 +2,7 @@ using Dalamud.Game;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
+using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using Lumina.Excel.Sheets;
 using System.Numerics;
 
@@ -95,6 +96,27 @@ internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
         ? player.GetClassJobExperience(job) : 0;
     public int Level => LevelFor(BlacksmithJob);
     public uint CurrentJob => player.IsLoaded ? player.ClassJob.RowId : 0;
+    // Gearset IDs in the game structure are zero-based; /gearset change is one-based.
+    // Never equip an unrelated job or guess at a missing gearset.
+    public int ResolveGearset(uint job, int preferred)
+    {
+        if (!player.IsLoaded || job is < 8 or > 15) return 0;
+        var module = RaptureGearsetModule.Instance();
+        if (module == null) return 0;
+        // A configured number is an override, otherwise find the first matching set.
+        if (preferred is >= 1 and <= 100)
+        {
+            var entry = module->GetGearset(preferred - 1);
+            if (entry != null && module->IsValidGearset(preferred - 1) && entry->ClassJob == job)
+                return preferred;
+        }
+        for (int i = 0; i < 100; i++)
+        {
+            var entry = module->GetGearset(i);
+            if (entry != null && module->IsValidGearset(i) && entry->ClassJob == job) return i + 1;
+        }
+        return 0;
+    }
     public bool IsBlacksmith => CurrentJob == BlacksmithJob;
     public bool LogReady
     {

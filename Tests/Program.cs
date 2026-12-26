@@ -54,6 +54,35 @@ Check(P([blade,ingot,alternative], new() { [11]=1,[13]=1 }).Next(blade).Recipe?.
 var cross = new RecipeInfo(9, "other job subcraft", 10, 10, 1, [N(15,1)], Job: 8);
 Check(P([blade,cross], new() { [11]=1,[15]=1 }).Next(blade).Recipe?.Job == 8, "Planner can route eligible cross-job ingredient recipes");
 
+// Exercise the same live-inventory replanning used by the trainer.
+var nestedStock = new Dictionary<uint,int> { [11] = 1 };
+var live = P([blade,ingot], nestedStock, gather:[12]);
+var first = live.NextRecovery(blade);
+Check(first.Kind == StepKind.Gather && first.Material?.ItemId == 12 && first.InventoryTarget == 3,
+    "Gather raw ingredients for a missing intermediate");
+nestedStock[12] = 3;
+Check(live.NextRecovery(blade).Recipe?.Id == 2, "After gathering, synthesize the missing intermediate");
+nestedStock[12] = 0; nestedStock[10] = 1;
+Check(live.NextRecovery(blade).Kind == StepKind.Gather, "Replan until every required intermediate is made");
+nestedStock[12] = 3;
+Check(live.NextRecovery(blade).Recipe?.Id == 2, "Craft second intermediate after acquiring new raw materials");
+nestedStock[12] = 0; nestedStock[10] = 2;
+Check(live.NextRecovery(blade).Recipe?.Id == 1, "Resume original Blacksmith recipe when all materials are present");
+Check(P([blade], gather:[10]).NextRecovery(blade).Kind == StepKind.Gather,
+    "Gather available materials even while an unrelated ingredient is unavailable");
+Check(P([blade,ingot], new() { [12] = 3 }).NextRecovery(blade).Recipe?.Id == 2,
+    "Craft available intermediate even when another root ingredient is unavailable");
+Check(P([blade,ingot], gather:[12]).NextRecovery(blade).Material?.ItemId == 12,
+    "Recover nested raw ingredients even when another root ingredient is unavailable");
+Check(P([blade], sold:[10]).NextRecovery(blade).Kind == StepKind.Blocked,
+    "Recovery does not buy for a recipe with a known impossible ingredient");
+Check(P([blade], sold:[10], gather:[10]).NextRecovery(blade).Kind == StepKind.Gather,
+    "Recovery can gather a vendor item rather than spend gil on an incomplete recipe");
+Check(P([blade,ingot], new() { [11] = 1, [12] = 3 }).NextRecovery(blade).Recipe?.Id == 2,
+    "When gathering source is unavailable, make the material instead");
+Check(P([blade,cross], new() { [11] = 1, [15] = 1 }).NextRecovery(blade).Recipe?.Job == 8,
+    "Recovery uses another eligible crafting job");
+Check(P([loopA,loopB]).NextRecovery(loopA).Kind == StepKind.Blocked, "Recovery still rejects cycles");
 var t = DateTime.UnixEpoch;
 var handoff = new MenuHandoff();
 handoff.Begin(t, TimeSpan.FromSeconds(25));

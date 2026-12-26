@@ -3,7 +3,7 @@
 
 ForgePath is a development-stage, independently created Dalamud plugin. It reads your character's normal Blacksmith crafting notebook and plans first-time syntheses using your actual job level, recipe unlocks, crafting-log completion and inventory. It coordinates existing third-party plugins rather than implementing crafting or gathering rotations itself.
 
-**Status:** Development release, v0.3.1.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required.
+**Status:** Development release, v0.3.2.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required.
 
 ## In-game interface
 
@@ -167,3 +167,19 @@ See [TESTING.md](TESTING.md) for the planned verification sequence.
   or subcrafting. Shop and travel costs still respect your settings.
 - See the shopping progress on the Trainer tab. Settings → Materials can disable
   grouped purchases to restore one-material planning.
+
+
+### v0.3.2 mounted and flying vendor travel
+
+- Automatically summon Mount Roulette on longer shop approaches (20 yalms by
+  default). Use the game's native action availability; walk when mounting is
+  unavailable.
+- When mounted and the current area permits unlocked flight, request vnavmesh
+  flight navigation. Otherwise ride on the ground. A failed flight route gets
+  a bounded ground-route fallback.
+- Stop navigation at the vendor, land, dismount, and wait for the game conditions
+  to settle before interacting. If necessary, attempt one navmesh-confirmed
+  descent. Pause with a useful status if landing cannot be confirmed.
+- Both options default to enabled. Settings → Materials exposes independent
+  mount and flight toggles and the minimum auto-mount distance. This only
+  changes ForgePath's own shop trips; GatherBuddy manages its own movement.

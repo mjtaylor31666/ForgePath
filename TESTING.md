@@ -63,3 +63,20 @@
   submit another purchase without a verified shop and confirmed inventory.
 - Pause and resume after a purchase; verify remaining targets are rebuilt against
   inventory, no previously obtained material is bought again, and crafting resumes.
+
+
+## v0.3.2 vendor mount and flight live checks
+
+- Pick a vendor more than 20 yalms away in a mount-enabled outdoor area with
+  flight unlocked. Confirm mounting completes before vnavmesh starts flight,
+  and the shop opens only after landing and dismounting. Verify grouped purchases
+  are unchanged.
+- Repeat in an area with locked flight: expect mounted ground navigation. In a
+  mount-disabled city, expect walking without repeated mount requests.
+- Test an already-mounted character, a short trip, and both settings toggles.
+- Start from another zone; check teleport, then a fresh flight/mount decision.
+- Test flight path rejection and flight failure: expect ground fallback, with
+  a bounded landing attempt if airborne. If landing fails, verify a safe pause
+  rather than an interaction or mount/dismount loop.
+- Pause or stop during travel and check existing owned-path cleanup; a paused
+  character may remain mounted until the next safe approach.

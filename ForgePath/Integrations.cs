@@ -87,8 +87,10 @@ internal sealed class Integrations(IDalamudPluginInterface pi)
     public bool NavReady => pi.GetIpcSubscriber<bool>("vnavmesh.Nav.IsReady").InvokeFunc();
     public bool NavBusy => pi.GetIpcSubscriber<bool>("vnavmesh.Path.IsRunning").InvokeFunc()
         || pi.GetIpcSubscriber<bool>("vnavmesh.SimpleMove.PathfindInProgress").InvokeFunc();
-    public bool MoveNear(Vector3 target) => pi.GetIpcSubscriber<Vector3, bool, float, bool>("vnavmesh.SimpleMove.PathfindAndMoveCloseTo")
-        .InvokeFunc(target, false, 2.5f);
+    public bool MoveNear(Vector3 target, bool fly = false, float tolerance = 2.5f) => pi.GetIpcSubscriber<Vector3, bool, float, bool>("vnavmesh.SimpleMove.PathfindAndMoveCloseTo")
+        .InvokeFunc(target, fly, tolerance);
+    public Vector3? FloorPoint(Vector3 from) => pi.GetIpcSubscriber<Vector3, bool, float, Vector3?>("vnavmesh.Query.Mesh.PointOnFloor")
+        .InvokeFunc(from, false, 5f);
     public void StopNav() => pi.GetIpcSubscriber<object>("vnavmesh.Path.Stop").InvokeAction();
 
     // GBR currently exposes these public methods in its CraftingGatherBridge,

@@ -190,4 +190,43 @@ Check(ShopSelection.ChooseVisit([..shopTargets, ..shopTargets], [nearby,sharedOt
 shopStock[11] = 1;
 Check(ShopSelection.ChooseVisit(shopTargets, [nearby,sharedOther], 200, 100, id => shopStock.GetValueOrDefault(id)) == null,
     "No shop trip when all recipe targets are already satisfied");
+// Vendor travel has explicit bounded transitions; no mount action is repeated
+// merely because its cast or animation has not finished yet.
+var travel = new VendorTravel();
+VendorTravelAction Depart(double seconds, bool mounted = false, bool airborne = false, bool busy = false,
+    bool canMount = true, bool canFly = true, float distance = 80, bool autoMount = true, bool autoFly = true)
+    => travel.Depart(t.AddSeconds(seconds), autoMount, autoFly, distance, 20, mounted, airborne, busy, canMount, canFly);
+Check(Depart(0, distance: 10) == VendorTravelAction.Walk, "Short vendor trips do not summon a mount");
+Check(Depart(0, canMount: false) == VendorTravelAction.Walk, "Mount-restricted zones use walking");
+Check(Depart(0, autoMount: false) == VendorTravelAction.Walk, "Respect disabled auto-mount setting");
+Check(Depart(0, busy: true) == VendorTravelAction.Wait, "Do not summon a mount while casting or occupied");
+Check(Depart(0) == VendorTravelAction.Mount, "Long vendor trip requests mount roulette once");
+Check(Depart(1) == VendorTravelAction.Wait && Depart(2, busy: true) == VendorTravelAction.Wait,
+    "Wait for mount confirmation instead of moving or repeating the action");
+Check(Depart(3, mounted: true, busy: true) == VendorTravelAction.Wait, "Mount animation must settle before navigating");
+Check(Depart(4, mounted: true) == VendorTravelAction.Fly, "Mounted vendor trip takes a flight route when unlocked");
+Check(Depart(4, mounted: true, canFly: false) == VendorTravelAction.Ride, "Ride on the ground when flight is locked");
+Check(Depart(4, mounted: true, autoFly: false) == VendorTravelAction.Ride, "Respect disabled vendor flight");
+Check(Depart(4, mounted: true, airborne: true, distance: 5) == VendorTravelAction.Fly,
+    "Already flying players may complete even a short flight approach");
+Check(Depart(8) == VendorTravelAction.Walk, "Unconfirmed mount times out to walking rather than retrying indefinitely");
+travel.Reset();
+Check(Depart(9) == VendorTravelAction.Mount, "A new vendor visit may mount independently");
+travel.MountRejected(t.AddSeconds(9));
+Check(Depart(10) == VendorTravelAction.Walk, "Rejected mount action falls back to walking");
+travel.BeginArrival(t.AddSeconds(20));
+Check(travel.Arrive(t.AddSeconds(20), true, true, false) == VendorTravelAction.Dismount,
+    "Arrival in flight requests a normal landing action");
+Check(travel.Arrive(t.AddSeconds(21), true, true, false) == VendorTravelAction.Wait,
+    "Landing action is throttled");
+Check(travel.Arrive(t.AddSeconds(22), true, false, false) == VendorTravelAction.Dismount,
+    "After landing, request dismount while still mounted");
+Check(travel.Arrive(t.AddSeconds(23), false, false, true) == VendorTravelAction.Wait,
+    "Dismount animation prevents interaction");
+Check(travel.Arrive(t.AddSeconds(24), false, false, false) == VendorTravelAction.Wait &&
+      travel.Arrive(t.AddSeconds(24.7), false, false, false) == VendorTravelAction.Interact,
+    "Open shop only after confirmed and settled dismount");
+travel.BeginArrival(t.AddSeconds(30));
+Check(travel.Arrive(t.AddSeconds(55), true, true, false) == VendorTravelAction.TimedOut,
+    "Unsuccessful landing pauses instead of looping or opening the shop airborne");
 Console.WriteLine($"{checks} planner, crafting-handoff and material-export checks passed.");

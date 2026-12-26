@@ -399,6 +399,12 @@ internal sealed class MainWindow : Window
             if (ImGui.InputInt("Maximum shop teleport fee", ref maxFee))
             { c.MaxShopTeleportFee = Math.Clamp(maxFee, 0, 10000); changed = true; }
         }
+        changed |= Check("Mount for longer vendor trips", c.MountForShops, x => c.MountForShops = x);
+        changed |= Check("Fly to vendors when flight is unlocked", c.FlyForShops, x => c.FlyForShops = x);
+        int mountDistance = c.ShopMountDistance;
+        ImGui.SetNextItemWidth(125);
+        if (ImGui.InputInt("Minimum auto-mount distance (yalms)", ref mountDistance))
+        { c.ShopMountDistance = Math.Clamp(mountDistance, 5, 200); changed = true; }
         ImGui.TextWrapped("Grouped shopping favors vendors carrying the most needed ingredients. Each purchase is verified; shop teleports count toward the session budget.");
         changed |= Check("Gather missing raw materials with GatherBuddy Reborn", c.AutoGather, x => c.AutoGather = x);
         changed |= Check("Batch missing gatherable materials into one list", c.BatchGathering, x => c.BatchGathering = x);

@@ -10,6 +10,9 @@ public sealed class Configuration : IPluginConfiguration
     public int BlacksmithGearset { get; set; } = 0;
     public bool AutoBuy { get; set; } = true;
     public bool BatchPurchases { get; set; } = true;
+    public bool MountForShops { get; set; } = true;
+    public bool FlyForShops { get; set; } = true;
+    public int ShopMountDistance { get; set; } = 20;
     public bool AutoTeleportToShops { get; set; } = true;
     public int MaxShopTeleportFee { get; set; } = 1000;
     public bool AutoGather { get; set; } = true;

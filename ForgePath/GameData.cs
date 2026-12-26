@@ -117,6 +117,34 @@ internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
         return true;
     }
 
+    // Mount Roulette uses the player's unlocked mounts. Native availability
+    // includes mount unlocks and restrictions such as city interiors.
+    private const uint MountRoulette = 9;
+    public bool CanMount()
+    {
+        var am = ActionManager.Instance();
+        var area = TerritoryInfo.Instance();
+        return player.IsLoaded && am != null && area != null && !area->MountsAndOrnamentsDisabled &&
+            am->GetActionStatus(ActionType.GeneralAction, MountRoulette) == 0;
+    }
+    public bool MountUp()
+    {
+        var am = ActionManager.Instance();
+        return CanMount() && am != null && am->UseAction(ActionType.GeneralAction, MountRoulette);
+    }
+    public bool CanFly()
+    {
+        var state = PlayerState.Instance();
+        var area = TerritoryInfo.Instance();
+        return player.IsLoaded && state != null && state->CanFly && area != null && !area->FlyingDisabled;
+    }
+    public bool TryLandOrDismount()
+    {
+        var am = ActionManager.Instance();
+        // In flight the normal mount action attempts landing first.
+        return am != null && am->UseAction(ActionType.Mount, 0);
+    }
+
     public int LevelFor(uint jobId) => player.IsLoaded && data.GetExcelSheet<ClassJob>().TryGetRow(jobId, out var job)
         ? player.GetClassJobLevel(job) : 0;
     public int Experience => player.IsLoaded && data.GetExcelSheet<ClassJob>().TryGetRow(BlacksmithJob, out var job)

@@ -3,7 +3,7 @@ using Dalamud.Plugin.Services;
 
 namespace ForgePath;
 
-internal enum Phase { Idle, Plan, SwitchForScan, OpenLog, PrepareCraft, LeaveMenu, Navigate, OpenShop, Buy, WaitBuy, WaitGather, WaitMaterials, WaitCraft, WaitGearset, WaitTravel }
+internal enum Phase { Idle, Plan, SwitchForScan, OpenLog, PrepareCraft, LeaveMenu, Navigate, LandForShop, OpenShop, Buy, WaitBuy, WaitGather, WaitMaterials, WaitCraft, WaitGearset, WaitTravel }
 internal sealed record RecipeStatus(RecipeInfo Recipe, bool Complete, bool Eligible, string? Blocked);
 internal sealed record TrainerView(int Level, bool LoggedIn, bool LogReady, int Total, int Completed,
     IReadOnlyList<RecipeStatus> Rows, bool Artisan, bool Nav, bool Gather, bool GatherCompatible,
@@ -20,6 +20,9 @@ internal sealed class Trainer(
     private IReadOnlyList<ShopTeleport> shopTeleports = [];
     private DateTime nextTeleportScan;
     private bool nativeTravel;
+    private readonly VendorTravel vendorTravel = new();
+    private bool flightPath, groundOnly, landingPathAttempted, landingForRoute;
+    private DateTime landingStarted, descentStarted;
     private ShopVisit? shoppingVisit;
     private readonly List<MaterialTarget> purchaseBatch = [];
     private int purchaseExpected;
@@ -262,6 +265,7 @@ internal sealed class Trainer(
                 case Phase.PrepareCraft: PrepareCraft(now); break;
                 case Phase.LeaveMenu: LeaveMenu(now); break;
                 case Phase.Navigate: Navigate(now); break;
+                case Phase.LandForShop: LandForShop(now); break;
                 case Phase.OpenShop: OpenShop(now); break;
                 case Phase.Buy: Buy(now); break;
                 case Phase.WaitBuy: WaitBuy(now); break;
@@ -597,6 +601,8 @@ internal sealed class Trainer(
         shoppingVisit = null;
         purchaseBatch.Clear();
         purchaseExpected = 0;
+        vendorTravel.Reset();
+        flightPath = groundOnly = landingPathAttempted = landingForRoute = false;
     }
 
     private void PrepareShopping(Planner planner)
@@ -680,14 +686,19 @@ internal sealed class Trainer(
         phase = Phase.Plan;
     }
 
+    private bool VendorTravelBusy => condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering,
+        ConditionFlag.OccupiedInEvent, ConditionFlag.Casting, ConditionFlag.Mounting, ConditionFlag.Mounting71);
+
     private void Navigate(DateTime now)
     {
         if (vendor.Route is not { } route) { phase = Phase.Plan; return; }
         if (client.TerritoryType != vendor.Zone)
         {
+            // Flying characters must land before a cross-zone travel request.
+            if (condition[ConditionFlag.InFlight]) { BeginLanding(now, true); return; }
             if (ipc.NavBusy || (ipc.TravelLoaded && ipc.TravelBusy))
             { Pause("Another navigation/travel job is active. Finish it and resume."); return; }
-            if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent, ConditionFlag.Casting)) return;
+            if (VendorTravelBusy) return;
             if (route.Teleport is { } teleport)
             {
                 long reserve = Math.Min(Math.Max(0, ShoppingBudget - teleport.Cost),
@@ -712,30 +723,138 @@ internal sealed class Trainer(
         }
         if (vendor.InRange)
         {
-            if (ownsNav) ipc.StopNav();
-            ownsNav = false;
-            vendor.Interact();
-            SetPhase(Phase.OpenShop, 15);
-            Say($"Opening {vendor.CurrentName}'s gil shop.");
+            BeginLanding(now, false);
             return;
         }
-        if (now >= deadline) { RejectVendor("Vendor path timed out."); return; }
         if (!ipc.NavLoaded) { RejectVendor("vnavmesh unloaded."); return; }
+        if (now >= deadline)
+        {
+            if (flightPath) { FallBackToGround(now, "Flight timed out."); return; }
+            RejectVendor("Vendor path timed out."); return;
+        }
         if (!ipc.NavReady) { status = "Waiting for vnavmesh to build the current map."; return; }
         if (ownsNav)
         {
+            if (flightPath && (!data.CanFly() || !condition.Any(ConditionFlag.Mounted, ConditionFlag.InFlight)))
+            { FallBackToGround(now, "Flight is no longer available."); return; }
             if (!ipc.NavBusy && now - started > TimeSpan.FromSeconds(4))
+            {
+                if (flightPath) { FallBackToGround(now, "Flight path ended before reaching the selected vendor."); return; }
                 RejectVendor("vnavmesh stopped before reaching the selected vendor.");
+            }
             return;
         }
         if (ipc.NavBusy) { Pause("vnavmesh already has an unrelated path."); return; }
-        if (condition.Any(ConditionFlag.Crafting, ConditionFlag.Gathering, ConditionFlag.OccupiedInEvent)) return;
-        if (vendor.Position is not { } position) { RejectVendor("Vendor location unavailable."); return; }
+        if (vendor.Position is not { } position || objects.LocalPlayer is not { } local)
+        { RejectVendor("Vendor location unavailable."); return; }
+
+        bool airborne = condition[ConditionFlag.InFlight];
+        bool mounted = condition[ConditionFlag.Mounted] || airborne;
+        bool allowFly = config.FlyForShops && !groundOnly;
+        bool canFly = data.CanFly();
+        var action = vendorTravel.Depart(now, config.MountForShops, allowFly,
+            System.Numerics.Vector3.Distance(local.Position, position), config.ShopMountDistance,
+            mounted, airborne, VendorTravelBusy, !mounted && data.CanMount(), canFly);
+        if (action == VendorTravelAction.Wait) return;
+        if (action == VendorTravelAction.Mount)
+        {
+            if (data.MountUp()) Say($"Mounting up for the trip to {vendor.CurrentName}.");
+            else vendorTravel.MountRejected(now);
+            return;
+        }
+        if (airborne && action != VendorTravelAction.Fly)
+        { BeginLanding(now, true); return; }
+        flightPath = action == VendorTravelAction.Fly;
         ownsNav = true;
-        if (!ipc.MoveNear(position)) { RejectVendor("vnavmesh could not start the vendor route."); return; }
+        if (!ipc.MoveNear(position, flightPath))
+        {
+            if (flightPath) { FallBackToGround(now, "vnavmesh could not start a flight path."); return; }
+            RejectVendor("vnavmesh could not start the vendor route."); return;
+        }
         started = now;
-        Say($"Walking to {vendor.CurrentName} with vnavmesh.");
+        var verb = flightPath ? "Flying" : action == VendorTravelAction.Ride ? "Riding" : "Walking";
+        Say($"{verb} to {vendor.CurrentName} with vnavmesh.");
     }
+
+    private void FallBackToGround(DateTime now, string reason)
+    {
+        if (ownsNav) ipc.StopNav();
+        ownsNav = false;
+        flightPath = false;
+        groundOnly = true;
+        Say($"{reason} Using ground navigation instead.");
+        if (condition[ConditionFlag.InFlight]) BeginLanding(now, true);
+        else SetPhase(Phase.Navigate, 110);
+    }
+
+    private void BeginLanding(DateTime now, bool forRoute)
+    {
+        if (ownsNav) ipc.StopNav();
+        ownsNav = false;
+        flightPath = false;
+        landingForRoute = forRoute;
+        landingPathAttempted = false;
+        landingStarted = now;
+        vendorTravel.BeginArrival(now);
+        SetPhase(Phase.LandForShop, 25);
+        Say(condition[ConditionFlag.InFlight] ? $"Landing near {vendor.CurrentName}." :
+            condition[ConditionFlag.Mounted] ? $"Dismounting near {vendor.CurrentName}." : $"Approaching {vendor.CurrentName}.");
+    }
+
+    private void LandForShop(DateTime now)
+    {
+        bool airborne = condition[ConditionFlag.InFlight];
+        bool mounted = condition[ConditionFlag.Mounted] || airborne;
+        if (now >= deadline)
+        { Pause("Could not safely land or dismount near the vendor. Land manually, then Resume."); return; }
+
+        // If direct landing was not possible, make one bounded descent to a
+        // navmesh-confirmed floor point. Never open a shop while still airborne.
+        if (ownsNav)
+        {
+            if (!ipc.NavLoaded) { Pause("vnavmesh unloaded during landing. Land manually, then Resume."); return; }
+            if (airborne && (ipc.NavBusy || now - descentStarted < TimeSpan.FromSeconds(2))) return;
+            ipc.StopNav();
+            ownsNav = false;
+        }
+        if (ipc.NavLoaded && ipc.NavBusy) return; // wait for the stopped path to settle
+
+        var action = vendorTravel.Arrive(now, mounted, airborne, VendorTravelBusy);
+        if (action == VendorTravelAction.TimedOut)
+        { Pause("Landing timed out. Land manually, then Resume."); return; }
+        if (airborne && !landingPathAttempted && now - landingStarted >= TimeSpan.FromSeconds(3) &&
+            !VendorTravelBusy && ipc.NavLoaded && ipc.NavReady && objects.LocalPlayer is { } local)
+        {
+            landingPathAttempted = true;
+            try
+            {
+                if (ipc.FloorPoint(local.Position + new System.Numerics.Vector3(0, 1, 0)) is { } floor &&
+                    ipc.MoveNear(floor + new System.Numerics.Vector3(0, 0.3f, 0), true, 0.65f))
+                {
+                    ownsNav = true;
+                    descentStarted = now;
+                    Say("Descending to a nearby navigable landing point.");
+                    return;
+                }
+            }
+            catch (Exception ex) { log.Warning($"ForgePath landing mesh query unavailable: {ex.Message}"); }
+        }
+        if (action == VendorTravelAction.Dismount) { data.TryLandOrDismount(); return; }
+        if (action != VendorTravelAction.Interact) return;
+        if (landingForRoute || client.TerritoryType != vendor.Zone || !vendor.InRange)
+        {
+            // Ground-only for the final approach, preventing a fly/dismount loop.
+            // For a cross-zone trip, a fresh landing/flight decision is made after travel.
+            groundOnly = client.TerritoryType == vendor.Zone;
+            vendorTravel.Reset();
+            SetPhase(Phase.Navigate, 110);
+            return;
+        }
+        vendor.Interact();
+        SetPhase(Phase.OpenShop, 15);
+        Say($"Opening {vendor.CurrentName}'s gil shop.");
+    }
+
     private void OpenShop(DateTime now)
     {
         if (vendor.Ready) { SetPhase(Phase.Buy, 15); return; }
@@ -929,7 +1048,7 @@ internal sealed class Trainer(
         if (nativeTravel)
         {
             if (client.TerritoryType == travelDestination && !condition.Any(ConditionFlag.Casting, ConditionFlag.BetweenAreas, ConditionFlag.BetweenAreas51))
-            { nativeTravel = false; SetPhase(Phase.Navigate, 110); return; }
+            { nativeTravel = false; vendorTravel.Reset(); groundOnly = false; SetPhase(Phase.Navigate, 110); return; }
             if (now >= deadline) RejectVendor("Teleport did not reach the vendor territory.");
             return;
         }
@@ -937,6 +1056,7 @@ internal sealed class Trainer(
         if (client.TerritoryType == travelDestination && !ipc.TravelBusy)
         {
             ownsTravel = false;
+            vendorTravel.Reset(); groundOnly = false;
             SetPhase(Phase.Navigate, 110);
             return;
         }

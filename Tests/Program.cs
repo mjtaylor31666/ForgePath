@@ -70,4 +70,40 @@ Check(handoff.Poll(t.AddSeconds(7), false, true) == MenuAction.Wait, "Intervenin
 Check(handoff.Poll(t.AddSeconds(8), true, true) == MenuAction.Wait, "Resume requires fresh stable readiness");
 Check(handoff.Poll(t.AddSeconds(30), true, false) == MenuAction.TimedOut, "A persistently blocked menu pauses instead of retrying forever");
 
-Console.WriteLine($"{checks} planner and crafting-handoff checks passed.");
+MaterialReport Report(RecipeInfo recipe, RecipeInfo[] recipes, Dictionary<uint,int> stock, uint[] sold, uint[] gathering)
+    => new MaterialPlanner(recipes, id => stock.GetValueOrDefault(id), sold.Contains, gathering.Contains, gathering.Contains, _ => true).Build(recipe);
+
+var both = Report(blade, [blade], new() { [10] = 1 }, [], [10,11]);
+Check(both.Targets.Count == 2 && both.Targets.Single(x => x.ItemId == 10).Missing == 1 &&
+    both.Targets.Single(x => x.ItemId == 10).Target == 2, "Combined gather list uses absolute inventory targets");
+Check(Report(blade, [blade], new() { [10] = 2, [11] = 1 }, [], [10,11]).Targets.Count == 0, "No gather requests for ingredients already in inventory");
+var reserveReport = Report(parent, [parent, ingot], new() { [12] = 4 }, [], [12]);
+Check(reserveReport.Targets.Single().Target == 5 && reserveReport.Targets.Single().Missing == 1, "Material report reserves parent stock before expanding the subcraft");
+var multiple = new RecipeInfo(20, "two ingots", 7, 10, 2, [N(12,3)]);
+var three = R(21, 300, N(10,3), N(11,1));
+var multiReport = Report(three, [three,multiple], new() { [11]=1 }, [], [12]);
+Check(multiReport.Crafts.First().Recipe.Id == 20 && multiReport.Crafts.First().Quantity == 2 &&
+    multiReport.Targets.Single().Target == 6, "Round up batches by yield and order intermediates before final craft");
+var chooseAlternative = Report(blade, [blade,ingot,alternative], new() { [11]=1,[13]=2 }, [], []);
+Check(chooseAlternative.Targets.Count == 0 && chooseAlternative.Crafts.Any(x => x.Recipe.Id == 8), "Choose viable alternative intermediate instead of unavailable raw material");
+var vendorFirst = Report(blade, [blade], new() { [11]=1 }, [10], [10]);
+Check(vendorFirst.Targets.Single().Source == MaterialSource.Vendor && vendorFirst.GatherTargets.Count == 0, "Known vendor materials excluded from gather export");
+var manual = Report(blade, [blade], new() { [11]=1 }, [], []);
+Check(manual.Targets.Single().Source == MaterialSource.Manual && manual.Targets.Single().Missing == 2, "Unsupported ingredients remain visible for manual supply");
+using (var json = System.Text.Json.JsonDocument.Parse(multiReport.ArtisanClipboard()))
+{
+    var recipes = json.RootElement.GetProperty("Recipes");
+    Check(recipes[0].GetProperty("ID").GetUInt32() == 20 && recipes[0].GetProperty("Quantity").GetInt32() == 2 &&
+        recipes[1].GetProperty("ID").GetUInt32() == 21, "Artisan clipboard contains exact recipe IDs and craft counts");
+}
+using (var ms = new MemoryStream(Convert.FromBase64String(both.GatherClipboard())))
+using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionMode.Decompress))
+{
+    Check(gz.ReadByte() == 6, "GBR list clipboard includes version 6 header");
+    using var json = System.Text.Json.JsonDocument.Parse(gz);
+    var root = json.RootElement;
+    Check(root.GetProperty("Quantities").GetProperty("10").GetInt32() == 2 &&
+        root.GetProperty("Quantities").GetProperty("11").GetInt32() == 1 &&
+        !root.GetProperty("Enabled").GetBoolean(), "GBR clipboard has exact targets and imports disabled for review");
+}
+Console.WriteLine($"{checks} planner, crafting-handoff and material-export checks passed.");

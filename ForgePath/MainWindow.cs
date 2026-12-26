@@ -13,14 +13,19 @@ internal sealed class MainWindow : Window
     private string search = "";
     private bool readyOnly;
     private uint? selected;
-    private string? settingsNotice;
+    private string? settingsNotice, materialNotice;
+    private int page;
+    private readonly Vector4 accent = new(0.36f, 0.76f, 0.79f, 1);
+    private readonly Vector4 panel = new(0.13f, 0.17f, 0.20f, 1);
+    private readonly Vector4 hover = new(0.20f, 0.34f, 0.39f, 1);
+    private readonly string[] pages = ["Trainer", "Crafting Log", "Materials", "Settings", "Activity"];
 
     public MainWindow(Plugin plugin) : base("ForgePath | Blacksmith Trainer###ForgePath")
     {
         this.plugin = plugin;
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(630, 470),
+            MinimumSize = new Vector2(780, 520),
             MaximumSize = new Vector2(float.MaxValue, float.MaxValue)
         };
     }
@@ -41,53 +46,101 @@ internal sealed class MainWindow : Window
             return;
         }
 
-        if (ImGui.BeginTabBar("ForgePathTabs"))
+        // Independent slate-and-teal styling with a persistent navigation rail.
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, panel);
+        ImGui.PushStyleColor(ImGuiCol.FrameBg, panel);
+        ImGui.PushStyleColor(ImGuiCol.Header, hover);
+        ImGui.PushStyleColor(ImGuiCol.HeaderHovered, new Vector4(0.24f, 0.42f, 0.46f, 1));
+        ImGui.PushStyleColor(ImGuiCol.Button, hover);
+        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.24f, 0.42f, 0.46f, 1));
+        ImGui.PushStyleColor(ImGuiCol.PlotHistogram, accent);
+        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 5f);
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 6f);
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(9, 6));
+        try
         {
-            if (ImGui.BeginTabItem("Trainer"))
-            { DrawTrainer(v); ImGui.EndTabItem(); }
-            if (ImGui.BeginTabItem($"Crafting Log ({v.Total-v.Completed})###CraftLog"))
-            { DrawLog(v); ImGui.EndTabItem(); }
-            if (ImGui.BeginTabItem("Settings"))
-            { DrawSettings(v); ImGui.EndTabItem(); }
-            if (ImGui.BeginTabItem("Activity"))
-            { DrawActivity(v); ImGui.EndTabItem(); }
-            ImGui.EndTabBar();
+            ImGui.TextColored(accent, "FORGEPATH");
+            ImGui.SameLine();
+            ImGui.TextDisabled($"Blacksmith • Lv. {v.Level} / 100");
+            ImGui.SameLine();
+            ImGui.TextColored(v.Running ? good : v.Paused ? warn : muted, v.Running ? "RUNNING" : v.Paused ? "PAUSED" : "IDLE");
+            ImGui.Separator();
+            ImGui.BeginChild("##forgepath-navigation", new Vector2(146, 0));
+            ImGui.Spacing();
+            for (int i = 0; i < pages.Length; i++)
+            {
+                string name = i == 2 && v.Materials is { Targets.Count: > 0 } m
+                    ? $"Materials ({m.Targets.Count})" : pages[i];
+                if (ImGui.Selectable($"{name}###nav{i}", page == i, ImGuiSelectableFlags.None, new Vector2(0, 28))) page = i;
+            }
+            ImGui.Separator();
+            ImGui.TextDisabled("DEPENDENCIES");
+            Dependency("Artisan", v.Artisan);
+            Dependency("vnavmesh", v.Nav);
+            Dependency("GBR", v.GatherCompatible);
+            ImGui.EndChild();
+            ImGui.SameLine();
+            ImGui.BeginChild("##forgepath-content", new Vector2(0, 0));
+            switch (page)
+            {
+                case 0: DrawTrainer(v); break;
+                case 1: DrawLog(v); break;
+                case 2: DrawMaterials(v); break;
+                case 3: DrawSettings(v); break;
+                case 4: DrawActivity(v); break;
+            }
+            ImGui.EndChild();
+        }
+        finally
+        {
+            ImGui.PopStyleVar(3);
+            ImGui.PopStyleColor(7);
         }
     }
 
     private void DrawTrainer(TrainerView v)
     {
         ImGui.Spacing();
-        ImGui.Text("BLACKSMITH LEVEL");
+        ImGui.TextColored(accent, "TRAINING OVERVIEW");
+        ImGui.Spacing();
+        ImGui.Text("Blacksmith level");
         ImGui.SameLine();
         ImGui.TextColored(good, $"{v.Level} / 100");
         ImGui.ProgressBar(Math.Clamp(v.Level / 100f, 0, 1), new Vector2(-1, 0), $"Level {v.Level}");
         ImGui.Spacing();
-        ImGui.Text("CRAFTING LOG");
+        ImGui.Text("Crafting log");
         ImGui.SameLine();
         ImGui.TextColored(good, $"{v.Completed:N0} / {v.Total:N0}");
         ImGui.ProgressBar(v.Total > 0 ? (float)v.Completed / v.Total : 0, new Vector2(-1, 0),
             $"{v.Total-v.Completed:N0} unfinished");
         ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Text("Dependencies");
-        Dependency("Artisan", v.Artisan); ImGui.SameLine();
-        Dependency("vnavmesh", v.Nav); ImGui.SameLine();
-        Dependency("GatherBuddy Reborn", v.Gather && v.GatherCompatible);
-        if (v.Gather && !v.GatherCompatible)
-            ImGui.TextColored(warn, "GBR loaded, but gather-only bridge is incompatible.");
-        if (plugin.Config.UseLifestream)
-            Dependency("Lifestream (optional travel)", v.Travel);
-        if (!v.LogReady)
-            ImGui.TextColored(warn, "Recipe data not loaded. Start Trainer will open the Crafting Log automatically.");
-
+        var budget = plugin.Config.GilBudget;
+        ImGui.Text($"Vendor budget • {v.Spent:N0} / {budget:N0} gil");
+        ImGui.ProgressBar(budget > 0 ? Math.Clamp((float)v.Spent / budget, 0, 1) : 0, new Vector2(-1, 0),
+            budget > 0 ? $"{Math.Max(0, budget - v.Spent):N0} gil remaining" : "Purchases disabled (zero budget)");
+        if (v.GearCondition >= 0)
+        {
+            ImGui.TextColored(v.GearCondition < plugin.Config.RepairThreshold ? warn : good,
+                $"Equipped gear: {v.GearCondition}% • Artisan repair {(v.ArtisanRepairEnabled ? "enabled" : "off")}");
+            ImGui.ProgressBar(Math.Clamp(v.GearCondition / 100f, 0, 1), new Vector2(-1, 0), $"{v.GearCondition}% lowest condition");
+        }
+        if (v.Gather && !v.GatherCompatible) ImGui.TextColored(warn, "GBR loaded but its gathering API/bridge is incompatible.");
+        if (plugin.Config.UseLifestream) Dependency("Lifestream travel", v.Travel);
+        if (!v.LogReady) ImGui.TextColored(warn, "Recipe data not loaded. Start Trainer will open the Crafting Log automatically.");
+        ImGui.Spacing();
         ImGui.Separator();
         ImGui.TextColored(v.Running ? good : v.Paused ? warn : muted, v.Running ? "RUNNING" : v.Paused ? "PAUSED" : "IDLE");
         ImGui.SameLine();
         ImGui.TextDisabled(v.Phase);
         ImGui.Text($"Current recipe: {v.Current}");
         ImGui.TextWrapped(v.Status);
-        ImGui.Text($"Vendor budget used: {v.Spent:N0} / {plugin.Config.GilBudget:N0} gil");
+        if (v.Materials is { Targets.Count: > 0 } materials)
+        {
+            ImGui.TextColored(warn, $"{materials.Targets.Count} missing material type(s) • {materials.Recipe.Name}");
+            if (ImGui.Button("View materials")) page = 2;
+            ImGui.SameLine();
+        }
+        ImGui.TextDisabled(plugin.Config.SmartQueue ? "Smart queue enabled" : "Level-priority queue");
         ImGui.Spacing();
 
         ImGui.BeginDisabled(v.Running || !v.Artisan || v.Level == 0);
@@ -115,6 +168,9 @@ internal sealed class MainWindow : Window
         ImGui.EndDisabled();
 
         ImGui.Spacing();
+        ImGui.BeginDisabled(v.Running || !v.LogReady);
+        if (ImGui.Button("Preview next recipe")) { plugin.Enqueue(t => t.PreviewNext()); page = 2; }
+        ImGui.EndDisabled();
         ImGui.TextDisabled("First-time crafts are preferred. Existing log marks are never cleared.");
         if (plugin.Config.RepeatForExperience)
             ImGui.TextWrapped("XP fallback enabled: repeat crafts only when no unfinished recipe can advance.");
@@ -197,6 +253,80 @@ internal sealed class MainWindow : Window
         ImGui.BeginDisabled(v.Running || v.Paused || !choice.Eligible || !v.Artisan);
         if (ImGui.Button("Craft This Recipe")) plugin.Enqueue(t => t.Start(choice.Recipe.Id));
         ImGui.EndDisabled();
+        ImGui.SameLine();
+        ImGui.BeginDisabled(!v.LogReady);
+        if (ImGui.Button("Preview materials")) { plugin.Enqueue(t => t.InspectMaterials(choice.Recipe.Id)); page = 2; }
+        ImGui.EndDisabled();
+    }
+
+    private void DrawMaterials(TrainerView v)
+    {
+        ImGui.TextColored(accent, "MATERIALS & PREFLIGHT");
+        ImGui.TextWrapped("Missing quantities account for items already in your bags and required subcrafts.");
+        if (ImGui.Button("Follow current recipe")) plugin.Enqueue(t => t.InspectMaterials(null));
+        ImGui.SameLine();
+        if (ImGui.Button("Preview next recipe")) plugin.Enqueue(t => t.PreviewNext());
+        ImGui.SameLine();
+        if (ImGui.Button("Refresh")) plugin.Enqueue(t => t.RefreshNow());
+        if (v.Materials is not { } report)
+        {
+            ImGui.TextWrapped("Choose an unfinished recipe in Crafting Log, or preview the next eligible recipe.");
+            return;
+        }
+        ImGui.Separator();
+        ImGui.TextColored(good, report.Recipe.Name);
+        ImGui.SameLine();
+        ImGui.TextDisabled($"Lv. {report.Recipe.Level}");
+        if (!v.LogReady) ImGui.TextColored(warn, "Last calculated targets; refresh after the game log loads.");
+        if (report.Targets.Count == 0) ImGui.TextColored(good, "All required materials are available.");
+        if (report.Targets.Count > 0 && ImGui.BeginTable("MissingMaterials", 5,
+            ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable | ImGuiTableFlags.ScrollY,
+            new Vector2(0, Math.Clamp(ImGui.GetContentRegionAvail().Y - 225, 125, 350))))
+        {
+            ImGui.TableSetupColumn("Ingredient", ImGuiTableColumnFlags.WidthStretch);
+            ImGui.TableSetupColumn("Have", ImGuiTableColumnFlags.WidthFixed, 55);
+            ImGui.TableSetupColumn("Missing", ImGuiTableColumnFlags.WidthFixed, 65);
+            ImGui.TableSetupColumn("Target", ImGuiTableColumnFlags.WidthFixed, 60);
+            ImGui.TableSetupColumn("Source", ImGuiTableColumnFlags.WidthFixed, 105);
+            ImGui.TableSetupScrollFreeze(0, 1);
+            ImGui.TableHeadersRow();
+            foreach (var row in report.Targets)
+            {
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn(); ImGui.TextUnformatted(row.Name);
+                ImGui.TableNextColumn(); ImGui.TextUnformatted(row.Have.ToString());
+                ImGui.TableNextColumn(); ImGui.TextColored(warn, row.Missing.ToString());
+                ImGui.TableNextColumn(); ImGui.TextUnformatted(row.Target.ToString());
+                ImGui.TableNextColumn(); ImGui.TextColored(row.Source == MaterialSource.Manual ? warn : accent,
+                    row.Source == MaterialSource.Manual && row.Gatherable ? "Gather manually" : row.Source.ToString());
+            }
+            ImGui.EndTable();
+        }
+        ImGui.TextDisabled($"{report.Crafts.Sum(x => x.Quantity)} planned syntheses • {report.GatherTargets.Count} gatherable material types");
+        if (ImGui.TreeNode("Planned crafts and intermediates"))
+        {
+            foreach (var craft in report.Crafts) ImGui.BulletText($"{craft.Quantity} × {craft.Recipe.Name} ({Trainer.JobName(craft.Recipe.Job)})");
+            ImGui.TreePop();
+        }
+        ImGui.Spacing();
+        ImGui.BeginDisabled(report.Targets.Count == 0 || !v.Artisan);
+        if (ImGui.Button("Add list to Artisan")) plugin.Enqueue(t => t.CreateArtisanList());
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        if (ImGui.Button("Copy Artisan list"))
+        { ImGui.SetClipboardText(report.ArtisanClipboard()); materialNotice = "Copied. Artisan → Crafting Lists → Import list from clipboard."; }
+        ImGui.BeginDisabled(report.GatherTargets.Count == 0);
+        if (ImGui.Button("Copy GatherBuddy list"))
+        { ImGui.SetClipboardText(report.GatherClipboard()); materialNotice = "Copied. GBR → Auto-Gather lists → Import from clipboard. Review and enable the imported list."; }
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        ImGui.BeginDisabled(report.Targets.Count == 0);
+        if (ImGui.Button("Copy shopping list"))
+        { ImGui.SetClipboardText(report.ShoppingClipboard()); materialNotice = "Copied missing materials and inventory targets."; }
+        ImGui.EndDisabled();
+        ImGui.TextWrapped("Artisan lists contain recipe IDs and quantities. GatherBuddy handles raw materials; target means total bag quantity, not extra quantity.");
+        if (materialNotice != null) ImGui.TextColored(good, materialNotice);
+        ImGui.TextWrapped(v.Status);
     }
 
     private void DrawSettings(TrainerView v)
@@ -206,7 +336,7 @@ internal sealed class MainWindow : Window
         ImGui.Spacing();
         if (v.Running) ImGui.TextColored(warn, "Pause the trainer to change settings.");
         ImGui.BeginDisabled(v.Running);
-        ImGui.Text("Leveling");
+        ImGui.TextColored(accent, "QUEUE & LEVELING");
         ImGui.SetNextItemWidth(90);
         int gearset = c.BlacksmithGearset;
         if (ImGui.InputInt("Blacksmith gearset # (0 = manual)", ref gearset))
@@ -228,7 +358,20 @@ internal sealed class MainWindow : Window
             { c.MaxXpRepeats = Math.Clamp(cap, 1, 500); changed = true; }
         }
         changed |= Check("Finish crafting log after reaching level 100", c.ContinueAt100, x => c.ContinueAt100 = x);
+        changed |= Check("Smart queue (prefer runnable recipes near your level)", c.SmartQueue, x => c.SmartQueue = x);
         changed |= Check("Automatically skip blocked recipes", c.SkipBlocked, x => c.SkipBlocked = x);
+        changed |= Check("Wait for manual materials instead of skipping", c.WaitForMissingMaterials, x => c.WaitForMissingMaterials = x);
+        ImGui.TextDisabled("While waiting, Skip Recipe still advances the queue.");
+        ImGui.Separator(); ImGui.TextColored(accent, "GEAR & REPAIRS");
+        int repair = c.RepairThreshold;
+        ImGui.SetNextItemWidth(100);
+        if (ImGui.InputInt("Repair threshold (%)", ref repair))
+        { c.RepairThreshold = Math.Clamp(repair, 10, 100); changed = true; }
+        ImGui.TextWrapped("Artisan can repair with dark matter or a nearby repair NPC. Repair costs are separate from the vendor budget.");
+        if (ImGui.Button("Enable Artisan auto-repair")) plugin.Enqueue(t => t.EnableArtisanRepair());
+        ImGui.SameLine();
+        ImGui.TextColored(v.ArtisanRepairEnabled ? good : warn, v.ArtisanRepairEnabled ? "Enabled" : "Off / unverified");
+        ImGui.TextDisabled("This button changes Artisan's persistent repair settings.");
 
         ImGui.Spacing(); ImGui.Separator(); ImGui.Text("Materials");
         changed |= Check("Buy from the Blacksmiths' Guild supplier", c.AutoBuy, x => c.AutoBuy = x);
@@ -240,6 +383,7 @@ internal sealed class MainWindow : Window
         if (ImGui.InputInt("Max gil per item", ref price))
         { c.MaxUnitPrice = Math.Clamp(price, 0, 1_000_000); changed = true; }
         changed |= Check("Gather with GatherBuddy Reborn when not sold", c.AutoGather, x => c.AutoGather = x);
+        changed |= Check("Batch missing gatherable materials into one list", c.BatchGathering, x => c.BatchGathering = x);
         changed |= Check("Allow other crafting jobs for required subcrafts", c.AllowOtherCrafts, x => c.AllowOtherCrafts = x);
         if (c.AllowOtherCrafts && ImGui.TreeNode("Other crafter gearsets"))
         {

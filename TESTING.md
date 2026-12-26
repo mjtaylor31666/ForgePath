@@ -4,7 +4,7 @@
 
 ## Automated build checks
 
-- [ ] `dotnet run --project Tests/ForgePath.Tests.csproj -c Release`: all planner and menu-handoff checks pass.
+- [ ] `dotnet run --project Tests/ForgePath.Tests.csproj -c Release`: all planner, menu-handoff and material-export checks pass.
 - [ ] `dotnet build ForgePath/ForgePath.csproj -c Release -p:Platform=x64`: compiles against the matching Dalamud API.
 - [ ] `scripts/Build.ps1`: validates generated package includes `ForgePath.dll` and `ForgePath.json`.
 - [ ] GitHub workflow completes successfully.
@@ -24,3 +24,12 @@
 8. With manual travel, verify pause outside Upper Decks and resume at Aftcastle. If optional Lifestream is enabled, verify the Limsa/Aftcastle route and no world changes.
 9. Check XP repeat limit and no-XP protection; check stop at level 100 and the optional finish-log setting.
 10. Manually inspect a released custom-repository entry and test the raw repository URL in a compatible Dalamud client.
+
+## v0.2.0 live checks
+- Preview a recipe with a partial ingredient stack and at least two missing gatherables. Compare have/missing/target with the game, then confirm one GBR run reaches every target and Artisan resumes.
+- Import copied Artisan JSON through Crafting Lists. Verify exact recipe IDs and subcraft quantities, no automatic start, and duplicate direct creation is rejected.
+- Import the copied GBR list in Auto-Gather; verify total target quantities and that the list starts disabled.
+- Force a missing, unsupported ingredient or unavailable node. Verify the queue stays on the recipe, shows the material plan and resumes once the needed items arrive. Test Skip while waiting.
+- Test smart queue with several eligible recipes, then disable it and compare level-priority order.
+- Enable Artisan repair from Settings on an idle Artisan; verify its persistent repair settings and test with an eligible repair source. Check low-condition warning and clear failure status if repairs are unavailable.
+- Verify the redesigned navigation rail, table scrolling, progress indicators and control access at normal and larger game UI scales.

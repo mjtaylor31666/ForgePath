@@ -9,5 +9,6 @@
   <ItemGroup>
     <Compile Include="../ForgePath/Planning.cs" Link="Planning.cs" />
     <Compile Include="../ForgePath/MenuHandoff.cs" Link="MenuHandoff.cs" />
+    <Compile Include="../ForgePath/MaterialPlan.cs" Link="MaterialPlan.cs" />
   </ItemGroup>
 </Project>

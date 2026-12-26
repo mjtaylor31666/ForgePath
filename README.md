@@ -3,17 +3,18 @@
 
 ForgePath is a development-stage, independently created Dalamud plugin. It reads your character's normal Blacksmith crafting notebook and plans first-time syntheses using your actual job level, recipe unlocks, crafting-log completion and inventory. It coordinates existing third-party plugins rather than implementing crafting or gathering rotations itself.
 
-**Status:** Development release, v0.1.1.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required. The repository index intentionally starts as an empty array until a real binary release exists.
+**Status:** Development release, v0.2.0.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required.
 
 ## In-game interface
 
-Enter `/forgepath` to open the window.
+Enter `/forgepath` to open the window. The redesigned slate-and-teal interface uses a navigation rail, progress meters, and dedicated workspaces.
 
 | Tab | Purpose |
 |---|---|
 | **Trainer** | Blacksmith level and crafting-log progress, dependency checks, current recipe, queue state and gil budget; Start, Pause, Resume, Skip, End Session. |
 | **Crafting Log** | Searchable list of unfinished regular level 1–100 Blacksmith recipes, level, unlocked/locked/blocked status, ingredient details, and a button to craft a selected recipe. Completed recipes are hidden automatically. |
-| **Settings** | Level range, gearsets, optional XP repeats, spending limits, material sources, optional travel, and supplier position capture. |
+| **Materials** | Inventory-aware preflight for the current or selected recipe; missing items, bag targets, planned intermediates, Artisan list creation/clipboard import, GBR list import, and shopping list. |
+| **Settings** | Smart queue, gear-repair threshold, optional XP repeats, spending limits, batch materials, manual-material waiting, optional travel, and supplier position capture. |
 | **Activity** | Recent events and actionable failure/skip reasons. |
 
 ### Commands
@@ -33,7 +34,15 @@ Enter `/forgepath` to open the window.
 | [GatherBuddy Reborn](https://github.com/FFXIV-CombatReborn/GatherBuddyReborn) | Gathers missing supported materials using a temporary gather-only list. |
 | [Lifestream](https://github.com/NightmareXIV/Lifestream) — optional | If enabled in Settings, handles teleport to Limsa and the Aftcastle aethernet connection. Otherwise, ForgePath pauses for cross-zone travel. |
 
-GBR's gather-only bridge is **version dependent** rather than a guaranteed public IPC. ForgePath checks the signatures of the bridge it knows and reports an incompatible version instead of guessing endpoints. Gearsets and the normal gathering jobs/areas must already be unlocked and configured.
+ForgePath first uses GBR's documented Automation IPC v1, including AutoGather.StartList, status and stop. Older versions can use the signature-checked gather-only bridge. Gearsets and gathering jobs/areas must already be unlocked and configured.
+
+### Material handoff and preflight
+- Choose **Preview next recipe** or select an unfinished recipe in Crafting Log and choose **Preview materials**. This estimates shortages for one intended synthesis plus required intermediates, not an entire level 1–100 shopping spree.
+- ForgePath prefers the guild supplier. When a gather task is next, it can batch multiple compatible missing materials into a temporary GatherBuddy Reborn list using **total inventory targets**, wait for every target in your bags, then switch to crafting and reopen the next recipe.
+- If an item cannot be sourced automatically, **Wait for manual materials** keeps the recipe active instead of skipping; you can export, gather or supply missing items and the queue rechecks automatically. Skip Recipe remains available.
+- **Add list to Artisan** uses the verified list import classes when compatible. It creates a saved recipe list without starting it, and avoids a duplicate name. **Copy Artisan list** uses Artisan's native JSON clipboard import; paste/import in Artisan → Crafting Lists. Artisan accepts recipe IDs and craft quantities, not raw ingredients. Use the list's ingredient view or GBR's Artisan import.
+- **Copy GatherBuddy list** generates an Auto-Gather import (version 6, compatible with current GBR), containing gatherable shortages as absolute bag targets, excluding vendor targets. Import in GBR → Auto-Gather lists → Import from clipboard; review/enable it manually. **Copy shopping list** includes all unmet targets and sources.
+- The **Enable Artisan auto-repair** button in Settings enables Artisan's persistent repair/threshold/stop-if-unrepairable settings on compatible versions; it affects Artisan outside ForgePath too. If unavailable, enable Automatic Repairs in Artisan manually. The repair feature requires dark matter and the proper crafter level or a usable nearby repair NPC. Repair charges are outside the vendor budget.
 
 ## Setup
 
@@ -47,10 +56,10 @@ GBR's gather-only bridge is **version dependent** rather than a guaranteed publi
 
 ## How the queue works
 
-1. Find an uncompleted, unlocked Blacksmith recipe within the selected range, prioritizing the closest level to your current Blacksmith level.
+1. Find an uncompleted, unlocked Blacksmith recipe within the selected range. Smart queue prefers immediately craftable, then vendor-supplied, then gatherable work within five levels of the highest eligible recipe.
 2. Read ingredient quantities and count available NQ/HQ inventory. Do not count items equipped or in the Armoury Chest.
 3. Prefer the guild supplier for items known to be sold there. Move to the supplier with vnavmesh, then verify the live shop and price before submitting the exact item ID and shortage only. Never buy from the Market Board.
-4. If the item isn't available from the guild supplier, ask GBR to gather it to the necessary inventory total when supported.
+4. If the item isn't available from the guild supplier, ask GBR to gather missing materials in a batch to the necessary inventory totals when supported.
 5. If the material is itself craftable, recursively plan a subcraft. By default, only Blacksmith subcrafts are allowed. Optional other-crafter support uses explicitly configured gearsets and checks their actual levels and recipe unlocks.
 6. Re-plan after each purchase, gathering task, or synthesis. Before every new Artisan request, automatically open the intended recipe in the in-game crafting log and wait for the menu to become ready. The menu closes before gathering, shopping, or gearset changes. Confirm first-time recipe completion against the live crafting-log mark; monitor inventory for intermediate and repeat crafts.
 7. Skip or pause on unsatisfied prerequisites, insufficient gear, missing unsupported materials, incompatible dependencies, timeouts, combat/duty/cutscene, or inventory issues. A blocked recipe includes its reason.
@@ -63,7 +72,7 @@ First-time crafting by itself does **not guarantee** leveling to 100. When no un
 - Tracks the **normal leveling notebook** (1–100), not every special/master/expert/housing recipe in the game. Some special recipes do not have a regular notebook completion marker.
 - The guild supplier stock is based on documented wares and confirmed against the live shop. Items requiring exchanges, Market Board purchases, combat drops, ventures, or specialist/fishing setup may require manual acquisition. GBR is used for supported mining/botany items, including crystals if present in the gathering sheet.
 - vnavmesh cannot traverse zone-loading screens by itself. Use optional Lifestream or travel manually to the Aftcastle. Lifestream requires attunement and may spend teleport gil separately from ForgePath's vendor budget.
-- Gearset setup, gathering unlocks, quest progression, recipe books, crafting stats, food, Artisan solver choices and repairs are not automated automatically by ForgePath.
+- Gearset setup, gathering unlocks, quest progression, recipe books, crafting stats, food and Artisan solver choices need player setup; repair is delegated to Artisan when enabled.
 - A purchase reserves budget when the request is sent. No generic confirmation dialogs are automatically accepted; check manually if required. Pause/stop operations are best-effort: an already-submitted purchase or synthesis may still complete.
 - No anti-detection functionality or evasive behavior is included.
 - Square Enix [prohibits third-party tools](https://na.finalfantasyxiv.com/lodestone/topics/detail/36c4d699763603fadd2e61482b0c5d56cb2e4547); use can lead to account penalties.
@@ -112,9 +121,10 @@ ForgePath/
   ForgePath/
     Plugin.cs             Dalamud lifecycle / commands
     Configuration.cs      Persisted user settings
-    MainWindow.cs         Four-tab ImGui interface
+    MainWindow.cs         Navigation rail and five workspaces
     GameData.cs           Real log, recipes, levels, inventory
-    Planning.cs           Pure material/dependency planner
+    Planning.cs           Pure next-action planner
+    MaterialPlan.cs       Inventory-aware material reports and exports
     Trainer.cs            Queue and verified progress state machine
     CraftingMenu.cs       Opens and verifies the real recipe notebook
     MenuHandoff.cs        Retry, readiness, and timeout policy

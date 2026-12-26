@@ -3,11 +3,11 @@ using Dalamud.Plugin.Services;
 
 namespace ForgePath;
 
-internal enum Phase { Idle, Plan, OpenLog, PrepareCraft, LeaveMenu, Navigate, OpenShop, Buy, WaitBuy, WaitGather, WaitCraft, WaitGearset, WaitTravel }
+internal enum Phase { Idle, Plan, OpenLog, PrepareCraft, LeaveMenu, Navigate, OpenShop, Buy, WaitBuy, WaitGather, WaitMaterials, WaitCraft, WaitGearset, WaitTravel }
 internal sealed record RecipeStatus(RecipeInfo Recipe, bool Complete, bool Eligible, string? Blocked);
 internal sealed record TrainerView(int Level, bool LoggedIn, bool LogReady, int Total, int Completed,
     IReadOnlyList<RecipeStatus> Rows, bool Artisan, bool Nav, bool Gather, bool GatherCompatible,
-    bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History);
+    bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History, MaterialReport? Materials = null, int GearCondition = -1, bool ArtisanRepairEnabled = false);
 
 internal sealed class Trainer(
     GameData data, Integrations ipc, Vendor vendor, CraftingMenu menu, Configuration config, IPlayerState player,
@@ -15,6 +15,15 @@ internal sealed class Trainer(
 {
     private readonly Dictionary<uint,string> blocked = new();
     private readonly HashSet<uint> notSold = [];
+    private readonly HashSet<uint> failedGather = [];
+    private readonly Dictionary<uint, MaterialTarget> gatherBatch = [];
+    private RecipeInfo? inspectedRecipe, lastMaterialRecipe;
+    private MaterialReport? materialReport, pendingMaterialReport, waitingMaterialReport;
+    private bool waitingExternalOnly;
+    private readonly Dictionary<uint, bool> gatherableCache = [];
+    private DateTime nextMaterialCheck;
+    private int gearCondition = -1;
+    private bool repairEnabled;
     private readonly List<string> history = [];
     private readonly MenuHandoff handoff = new();
     private RecipeInfo? root;
@@ -52,6 +61,58 @@ internal sealed class Trainer(
         Publish();
     }
     public void RefreshNow() { nextScan = DateTime.MinValue; }
+    public void InspectMaterials(uint? id)
+    {
+        inspectedRecipe = id is uint recipeId ? data.Recipes.FirstOrDefault(r => r.Id == recipeId) : null;
+        UpdateMaterials();
+        Publish();
+    }
+    public void PreviewNext()
+    {
+        if (Running) { InspectMaterials(null); return; }
+        if (!data.LogReady) { Say("Open the in-game crafting log to preview recipes."); Publish(); return; }
+        var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count, CanBuy, CanGather, CanCraft);
+        var candidates = Candidates();
+        inspectedRecipe = ChooseRoot(planner, candidates);
+        if (inspectedRecipe == null) Say("No eligible unfinished recipes to preview.");
+        materialReport = inspectedRecipe == null ? null : BuildMaterials(inspectedRecipe);
+        Publish();
+    }
+    public void CreateArtisanList()
+    {
+        if (materialReport == null || materialReport.Targets.Count == 0) return;
+        try
+        {
+            ipc.CreateArtisanList(materialReport.ArtisanClipboard());
+            Say($"Added Artisan crafting list: ForgePath - {materialReport.Recipe.Name}. The list was not started.");
+        }
+        catch (Exception ex)
+        { Say($"Artisan list API unavailable: {ex.GetBaseException().Message}. Use Copy Artisan list instead."); }
+        Publish();
+    }
+    public void EnableArtisanRepair()
+    {
+        if (Running) return;
+        try
+        {
+            ipc.EnableArtisanRepair(config.RepairThreshold);
+            repairEnabled = true;
+            Say("Artisan automatic repairs enabled. Repair gil/dark matter is separate from the vendor budget.");
+        }
+        catch (Exception ex)
+        { Say($"Could not enable Artisan repairs: {ex.GetBaseException().Message}. Enable Automatic Repairs in Artisan manually."); }
+        Publish();
+    }
+    private MaterialReport BuildMaterials(RecipeInfo recipe) =>
+        new MaterialPlanner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count,
+            CanBuy, CanGather, IsGatherable, CanCraft).Build(recipe);
+    private void UpdateMaterials()
+    {
+        if (!player.IsLoaded || !client.IsLoggedIn) { materialReport = null; return; }
+        if (!data.LogReady) return;
+        var recipe = inspectedRecipe ?? root ?? lastMaterialRecipe;
+        materialReport = recipe == null ? null : BuildMaterials(recipe);
+    }
     public void Start(uint? recipeId = null)
     {
         if (Running) return;
@@ -60,7 +121,9 @@ internal sealed class Trainer(
         if (data.Level == 0) { Say("Unlock Blacksmith at the guild first."); return; }
         if (ipc.ArtisanBusy || ipc.ArtisanStopped) { Say("Artisan is already busy or externally stopped. Finish/resume its work first."); return; }
         Refresh();
-        blocked.Clear(); notSold.Clear(); history.Clear(); spent = 0; xpRepeats = 0;
+        blocked.Clear(); notSold.Clear(); failedGather.Clear(); gatherBatch.Clear(); history.Clear(); spent = 0; xpRepeats = 0;
+        inspectedRecipe = lastMaterialRecipe = null; materialReport = pendingMaterialReport = waitingMaterialReport = null;
+        gatherableCache.Clear();
         root = recipeId is uint id ? data.Recipes.FirstOrDefault(r => r.Id == id) : null;
         singleRecipe = recipeId.HasValue;
         if (singleRecipe && (root == null || data.Complete(root.Id) || (View.LogReady && !data.Eligible(root))))
@@ -106,7 +169,7 @@ internal sealed class Trainer(
         Say($"Skipped {name}.");
         Publish();
     }
-    public void ClearBlocked() { blocked.Clear(); notSold.Clear(); Refresh(); Say("Cleared session skips."); Publish(); }
+    public void ClearBlocked() { blocked.Clear(); notSold.Clear(); failedGather.Clear(); gatherableCache.Clear(); Refresh(); Say("Cleared session skips."); Publish(); }
 
     private void Say(string message)
     {
@@ -131,7 +194,7 @@ internal sealed class Trainer(
     private void BlockRoot(string why, bool forceSkip = false)
     {
         StopOwned();
-        if (root != null) blocked[root.Id] = why;
+        if (root != null) { blocked[root.Id] = why; lastMaterialRecipe = root; }
         Say($"{root?.Name ?? "Queue"}: {why}");
         pending = null; root = null; repeatRoot = false;
         if (singleRecipe || (!config.SkipBlocked && !forceSkip)) { Running = false; phase = Phase.Idle; }
@@ -163,14 +226,14 @@ internal sealed class Trainer(
             { Stop("Unsafe game state (combat, duty, or cutscene); queue stopped."); return; }
             if (condition.Any(ConditionFlag.BetweenAreas, ConditionFlag.BetweenAreas51))
             {
-                if (phase is not (Phase.WaitGather or Phase.WaitTravel)) { Pause("Zone transition detected. Resume after loading."); }
+                if (phase is not (Phase.WaitGather or Phase.WaitTravel or Phase.WaitMaterials)) { Pause("Zone transition detected. Resume after loading."); }
                 return; // GBR owns zone changes while gathering.
             }
             if (objects.LocalPlayer == null) return;
             if (!ipc.ArtisanLoaded) { Stop("Artisan was unloaded."); return; }
             if (phase != Phase.WaitGather && phase != Phase.WaitCraft && phase != Phase.WaitGearset &&
                 phase != Phase.WaitBuy && phase != Phase.WaitTravel && phase != Phase.OpenLog &&
-                phase != Phase.PrepareCraft && phase != Phase.LeaveMenu && ipc.ArtisanBusy)
+                phase != Phase.PrepareCraft && phase != Phase.LeaveMenu && phase != Phase.WaitMaterials && ipc.ArtisanBusy)
             { status = "Waiting for Artisan to become idle."; Publish(); return; }
 
             switch (phase)
@@ -184,6 +247,7 @@ internal sealed class Trainer(
                 case Phase.Buy: Buy(now); break;
                 case Phase.WaitBuy: WaitBuy(now); break;
                 case Phase.WaitGather: WaitGather(now); break;
+                case Phase.WaitMaterials: WaitMaterials(now); break;
                 case Phase.WaitCraft: WaitCraft(now); break;
                 case Phase.WaitGearset: WaitGearset(now); break;
                 case Phase.WaitTravel: WaitTravel(now); break;
@@ -198,9 +262,31 @@ internal sealed class Trainer(
     }
 
     private bool CanBuy(uint id) => config.AutoBuy && ipc.NavLoaded && data.VendorItems.Contains(id) && !notSold.Contains(id);
-    private bool CanGather(uint id) => config.AutoGather && ipc.GatherCompatible && data.GatherItems.Contains(id);
+    private bool IsGatherable(uint id)
+    {
+        if (gatherableCache.TryGetValue(id, out bool value)) return value;
+        value = ipc.CanGatherItem(id, data.GatherItems.Contains(id));
+        gatherableCache[id] = value;
+        return value;
+    }
+    private bool CanGather(uint id) => config.AutoGather && ipc.GatherCompatible && !failedGather.Contains(id) && IsGatherable(id);
     private bool CanCraft(RecipeInfo r) => data.Eligible(r) &&
         (r.Job == GameData.BlacksmithJob || (config.AllowOtherCrafts && config.GearsetFor(r.Job) is >= 1 and <= 100));
+
+    private RecipeInfo[] Candidates() => data.Recipes.Where(r => r.Level >= config.MinRecipeLevel &&
+        r.Level <= config.MaxRecipeLevel && !blocked.ContainsKey(r.Id) && data.Eligible(r) && !data.Complete(r.Id))
+        .OrderByDescending(r => r.Level).ThenBy(r => r.Id).ToArray();
+
+    private RecipeInfo? ChooseRoot(Planner planner, RecipeInfo[] candidates)
+    {
+        var first = candidates.FirstOrDefault();
+        if (!config.SmartQueue || first == null) return first;
+        var ranked = candidates.Where(r => r.Level >= first.Level - 5).Take(40)
+            .Select(r => (Recipe: r, Step: planner.Next(r))).ToArray();
+        return ranked.FirstOrDefault(x => x.Step.Kind == StepKind.Craft).Recipe ??
+            ranked.FirstOrDefault(x => x.Step.Kind == StepKind.Buy).Recipe ??
+            ranked.FirstOrDefault(x => x.Step.Kind == StepKind.Gather).Recipe ?? first;
+    }
 
     private void Plan()
     {
@@ -228,10 +314,7 @@ internal sealed class Trainer(
         if (root == null)
         {
             // One first-time craft per recipe: prioritize recipes nearest current level.
-            var candidates = data.Recipes.Where(r => r.Level >= config.MinRecipeLevel && r.Level <= config.MaxRecipeLevel
-                && !blocked.ContainsKey(r.Id) && data.Eligible(r) && !data.Complete(r.Id))
-                .OrderByDescending(r => r.Level).ThenBy(r => r.Id).ToArray();
-            root = candidates.FirstOrDefault();
+            root = ChooseRoot(planner, Candidates());
             repeatRoot = false;
             if (root == null && config.RepeatForExperience && data.Level < 100 && xpRepeats < config.MaxXpRepeats)
             {
@@ -249,11 +332,19 @@ internal sealed class Trainer(
                     : "No eligible unfinished recipes. Unlock more recipes or enable optional repeat XP crafting.");
                 return;
             }
+            lastMaterialRecipe = root;
+            UpdateMaterials();
             Say($"{(repeatRoot ? "XP repeat" : "Next unfinished recipe")}: {root.Name} (Lv. {root.Level}).");
         }
 
         pending = planner.Next(root);
-        if (pending.Kind == StepKind.Blocked) { BlockRoot(pending.Message); return; }
+        pendingMaterialReport = pending.Kind is StepKind.Gather or StepKind.Blocked ? BuildMaterials(root) : null;
+        if (pending.Kind == StepKind.Blocked)
+        {
+            if (config.WaitForMissingMaterials && pendingMaterialReport is { Targets.Count: > 0 })
+            { HoldForMaterials(pending.Message); return; }
+            BlockRoot(pending.Message); return;
+        }
         if (pending.Kind == StepKind.Craft && pending.Recipe is { } recipe && data.CurrentJob == recipe.Job)
         {
             SetPhase(Phase.PrepareCraft, 25);
@@ -294,14 +385,34 @@ internal sealed class Trainer(
                 Say(pending.Message);
                 return;
             case StepKind.Gather:
-                if (pending.Material is { } gather && data.Count(gather.ItemId) >= pending.Quantity)
-                { phase = Phase.Plan; return; }
-                if (ipc.GatherBusy) { Stop("GatherBuddy Reborn already has an active job; finish it before starting ForgePath."); return; }
-                if (ipc.NavBusy) { Stop("vnavmesh is already moving; stop the unrelated route first."); return; }
-                ownsGather = true;
-                ipc.StartGather($"ForgePath-{root.Id}", pending.Material!.ItemId, pending.Quantity);
-                Say(pending.Message + $" Target total: {pending.Quantity}.");
-                SetPhase(Phase.WaitGather, 1800);
+                if (pending.Material is not { } gather) { BlockRoot("Gather target lost."); return; }
+                if (data.Count(gather.ItemId) >= pending.Quantity) { phase = Phase.Plan; return; }
+                if (ipc.GatherBusy || (ipc.NavLoaded && ipc.NavBusy))
+                { HoldForMaterials("Another gathering or navigation job is active. Waiting for it to finish.", true); return; }
+                gatherBatch.Clear();
+                // Only batch expansion if it agrees with the planner's concrete
+                // next target and has no unresolved manual dependency.
+                var report = pendingMaterialReport ?? BuildMaterials(root);
+                var automatic = report.Targets.Where(x => x.Source == MaterialSource.Gather).ToArray();
+                if (config.BatchGathering && !report.Targets.Any(x => x.Source == MaterialSource.Manual) &&
+                    automatic.Any(x => x.ItemId == gather.ItemId && x.Target >= pending.Quantity))
+                    foreach (var target in automatic.Where(t => data.Count(t.ItemId) < t.Target))
+                        gatherBatch[target.ItemId] = target;
+                if (!gatherBatch.ContainsKey(gather.ItemId))
+                    gatherBatch[gather.ItemId] = new(gather.ItemId, gather.Name, data.Count(gather.ItemId),
+                        Math.Max(0, pending.Quantity - data.Count(gather.ItemId)), pending.Quantity, MaterialSource.Gather, true);
+                try
+                {
+                    ownsGather = true;
+                    ipc.StartGather($"ForgePath-{root.Id}-{Guid.NewGuid():N}", gatherBatch.ToDictionary(x => x.Key, x => x.Value.Target));
+                    Say($"Sent {gatherBatch.Count} missing material(s) to GatherBuddy Reborn. Crafting will resume automatically.");
+                    SetPhase(Phase.WaitGather, 1800);
+                }
+                catch (Exception ex)
+                {
+                    log.Warning($"GBR start failed: {ex.GetBaseException().Message}");
+                    GatherFailed(ex.GetBaseException().Message);
+                }
                 return;
             default:
                 BlockRoot("Unexpected pending task.");
@@ -375,6 +486,9 @@ internal sealed class Trainer(
                     .Any(g => data.Count(g.Key) < g.Sum(i => i.Amount)) ||
                     (root?.Id == recipe.Id && !repeatRoot && data.Complete(recipe.Id)))
                 { phase = Phase.Plan; return; }
+                int conditionPercent = data.GearCondition;
+                if (conditionPercent >= 0 && conditionPercent < config.RepairThreshold && !ipc.ArtisanRepairEnabled)
+                { Pause($"Equipped gear is at {conditionPercent}%. Enable Artisan automatic repairs or repair your gear, then Resume."); return; }
                 wasComplete = data.Complete(recipe.Id);
                 before = data.Count(recipe.ResultId);
                 beforeXp = data.Experience; beforeLevel = data.Level;
@@ -476,19 +590,74 @@ internal sealed class Trainer(
         { vendor.Close(); Say($"Inventory confirmed purchase of {item.Name}."); phase = Phase.Plan; return; }
         if (now >= deadline) BlockRoot("Purchase did not increase inventory. Check shop confirmation, inventory and gil.");
     }
-    private void WaitGather(DateTime now)
+    private void HoldForMaterials(string why, bool externalOnly = false)
     {
-        if (pending?.Material is not { } item) { BlockRoot("Gathering target lost."); return; }
-        if (data.Count(item.ItemId) >= pending.Quantity)
+        StopOwned();
+        pending = null;
+        nextMaterialCheck = DateTime.MinValue;
+        phase = Phase.WaitMaterials;
+        waitingExternalOnly = externalOnly;
+        lastMaterialRecipe = root;
+        waitingMaterialReport = data.LogReady && root != null ? BuildMaterials(root) : pendingMaterialReport;
+        if (!externalOnly && menu.Visible && !menu.SynthesisActive && !ipc.ArtisanBusy) menu.Close();
+        if (data.LogReady) UpdateMaterials();
+        else if (inspectedRecipe == null && waitingMaterialReport != null) materialReport = waitingMaterialReport;
+        Say($"{why} Open Materials to export a list or supply the items. ForgePath will recheck automatically.");
+    }
+
+    private void WaitMaterials(DateTime now)
+    {
+        if (root == null) { phase = Phase.Plan; return; }
+        if (now < nextMaterialCheck) return;
+        nextMaterialCheck = now.AddSeconds(3);
+        if (ipc.ArtisanBusy || ipc.ArtisanStopped || menu.SynthesisActive ||
+            condition.Any(ConditionFlag.Gathering, ConditionFlag.ExecutingGatheringAction, ConditionFlag.ExecutingCraftingAction,
+                ConditionFlag.OccupiedInEvent, ConditionFlag.Casting) ||
+            (ipc.NavLoaded && ipc.NavBusy) || (ipc.GatherCompatible && ipc.GatherBusy)) return;
+        if (!repeatRoot && data.Complete(root.Id)) { phase = Phase.Plan; return; }
+        if (waitingExternalOnly) { phase = Phase.Plan; return; }
+        if (!data.LogReady)
         {
-            ipc.StopGather(); ownsGather = false;
-            Say($"Gathering confirmed: {item.Name} ({data.Count(item.ItemId)} available).");
+            // The current report has exact inventory targets from the last
+            // open log. Reopen only after stock has changed to avoid a loop.
+            if (waitingMaterialReport is { } report && report.Recipe.Id == root.Id &&
+                !report.Targets.Any(x => data.Count(x.ItemId) != x.Have) &&
+                !root.Ingredients.GroupBy(x => x.ItemId).All(g => data.Count(g.Key) >= g.Sum(x => x.Amount))) return;
             phase = Phase.Plan; return;
         }
-        if (!ipc.GatherCompatible) { BlockRoot("GatherBuddy Reborn was unloaded or its bridge changed."); return; }
+        var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count, CanBuy, CanGather, CanCraft);
+        if (planner.Next(root).Kind != StepKind.Blocked)
+        {
+            Say("Required materials or an available source detected. Resuming the recipe.");
+            phase = Phase.Plan;
+        }
+    }
+
+    private void GatherFailed(string why)
+    {
+        foreach (var target in gatherBatch.Values.Where(t => data.Count(t.ItemId) < t.Target))
+            failedGather.Add(target.ItemId);
+        StopOwned();
+        gatherBatch.Clear();
+        if (config.WaitForMissingMaterials) HoldForMaterials($"Auto-gather could not finish: {why}.");
+        else { phase = Phase.Plan; Say($"Auto-gather could not finish: {why}. Trying other sources."); }
+    }
+
+    private void WaitGather(DateTime now)
+    {
+        if (gatherBatch.Count == 0) { BlockRoot("Gathering targets lost."); return; }
+        var remaining = gatherBatch.Values.Where(t => data.Count(t.ItemId) < t.Target).ToArray();
+        if (remaining.Length == 0)
+        {
+            ipc.StopGather(); ownsGather = false;
+            Say($"Gathering confirmed: all {gatherBatch.Count} material target(s) are in inventory.");
+            gatherBatch.Clear();
+            nextScan = DateTime.MinValue; phase = Phase.Plan; return;
+        }
+        if (!ipc.GatherCompatible) { GatherFailed("GatherBuddy Reborn unloaded or its integration changed"); return; }
         if (now >= deadline || (!ipc.GatherActive && now - started > TimeSpan.FromSeconds(12)))
-            BlockRoot($"GatherBuddy did not reach the required inventory for {item.Name}; check your gathering level, unlocks and GBR status.");
-        else status = $"Gathering {item.Name}: {data.Count(item.ItemId)} / {pending.Quantity}.";
+            { GatherFailed("GBR stopped before reaching the inventory targets. Check gathering levels, unlocks and settings"); return; }
+        status = $"Gathering {gatherBatch.Count - remaining.Length}/{gatherBatch.Count} materials • {remaining[0].Name}: {data.Count(remaining[0].ItemId)}/{remaining[0].Target}.";
     }
     private void WaitCraft(DateTime now)
     {
@@ -516,7 +685,12 @@ internal sealed class Trainer(
             nextScan = DateTime.MinValue; phase = Phase.Plan; return;
         }
         if (now >= deadline || (!busy && now - started > TimeSpan.FromSeconds(busySeen ? 15 : 25)))
-            BlockRoot("Artisan did not confirm a successful craft. Check gear, durability, solver and unlocks.");
+        {
+            int durability = data.GearCondition;
+            if (durability >= 0 && durability < config.RepairThreshold)
+                Pause($"Artisan could not complete the craft and gear is at {durability}%. Repair or check Artisan's repair options, then Resume.");
+            else BlockRoot("Artisan did not confirm a successful craft. Check gear, durability, solver and unlocks.");
+        }
         else status = $"Artisan crafting {recipe.Name}…";
     }
     private void WaitTravel(DateTime now)
@@ -548,9 +722,13 @@ internal sealed class Trainer(
     private void Refresh()
     {
         if (!player.IsLoaded || !client.IsLoggedIn || condition.Any(ConditionFlag.BetweenAreas,ConditionFlag.BetweenAreas51))
-        { level = 0; rows = []; return; }
+        { level = 0; rows = []; if (!client.IsLoggedIn) { materialReport = null; inspectedRecipe = lastMaterialRecipe = null; } return; }
         level = data.Level;
+        gatherableCache.Clear();
+        gearCondition = data.GearCondition;
+        repairEnabled = ipc.ArtisanRepairEnabled;
         rows = data.Recipes.Select(r => new RecipeStatus(r, data.Complete(r.Id), data.Eligible(r), blocked.GetValueOrDefault(r.Id))).ToArray();
+        UpdateMaterials();
         Publish();
     }
     private void Publish()
@@ -558,6 +736,6 @@ internal sealed class Trainer(
         bool logReady = player.IsLoaded && client.IsLoggedIn && data.LogReady;
         View = new TrainerView(level, player.IsLoaded && client.IsLoggedIn, logReady, rows.Count,
             rows.Count(r => r.Complete), rows, ipc.ArtisanLoaded, ipc.NavLoaded, ipc.GatherLoaded, ipc.GatherCompatible,
-            Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray());
+            Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray(), materialReport, gearCondition, repairEnabled);
     }
 }

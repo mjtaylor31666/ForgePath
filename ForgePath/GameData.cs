@@ -117,6 +117,23 @@ internal unsafe sealed class GameData(IDataManager data, IPlayerState player)
         return inventory == null ? 0 : inventory->GetInventoryItemCount(itemId, false, false, false)
              + inventory->GetInventoryItemCount(itemId, true, false, false);
     }
+    public int GearCondition
+    {
+        get
+        {
+            var inventory = InventoryManager.Instance();
+            if (inventory == null) return -1;
+            var equipped = inventory->GetInventoryContainer(InventoryType.EquippedItems);
+            if (equipped == null) return -1;
+            int lowest = int.MaxValue;
+            for (int i = 0; i < equipped->Size; i++)
+            {
+                var item = equipped->GetInventorySlot(i);
+                if (item != null && item->ItemId != 0) lowest = Math.Min(lowest, item->Condition / 300);
+            }
+            return lowest == int.MaxValue ? -1 : lowest;
+        }
+    }
     public uint Gil { get { var inv = InventoryManager.Instance(); return inv != null ? inv->GetGil() : 0; } }
     public uint EmptySlots { get { var inv = InventoryManager.Instance(); return inv != null ? inv->GetEmptySlotsInBag() : 0; } }
 }

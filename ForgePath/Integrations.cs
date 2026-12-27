@@ -7,6 +7,7 @@ namespace ForgePath;
 
 internal sealed class Integrations(IDalamudPluginInterface pi)
 {
+    public RetainerReachBridge Retainers { get; } = new(pi);
     public bool ArtisanLoaded => Loaded("Artisan");
     public bool NavLoaded => Loaded("vnavmesh");
     public bool TravelLoaded => Loaded("Lifestream");
@@ -202,3 +203,4 @@ internal sealed class Integrations(IDalamudPluginInterface pi)
         }
     }
 }
+

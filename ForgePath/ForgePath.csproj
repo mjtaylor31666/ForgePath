@@ -1,13 +1,13 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
-    <Version>0.3.7.0</Version>
+    <Version>0.3.8.0</Version>
     <AssemblyName>ForgePath</AssemblyName>
     <RootNamespace>ForgePath</RootNamespace>
     <Author>ForgePath Contributors</Author>
     <RepoUrl>https://github.com/mjtaylor31666/ForgePath</RepoUrl>
     <Name>ForgePath</Name>
     <Punchline>Blacksmith crafting-log progression and material planning.</Punchline>
-    <Description>Track unfinished Blacksmith recipes and coordinate Artisan, vnavmesh and GatherBuddy Reborn.</Description>
+    <Description>Track unfinished Blacksmith recipes and coordinate Artisan, vnavmesh, GatherBuddy Reborn and RetainerReach.</Description>
     <Tags>crafting;blacksmith;leveling;utility</Tags>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

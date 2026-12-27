@@ -2,7 +2,7 @@ namespace ForgePath;
 
 public sealed record Need(uint ItemId, string Name, int Amount);
 public sealed record RecipeInfo(uint Id, string Name, int Level, uint ResultId, int Yield, IReadOnlyList<Need> Ingredients, uint Job = 9);
-public enum StepKind { Craft, Buy, Gather, Market, Blocked }
+public enum StepKind { Craft, Buy, Gather, Market, Blocked, Retainer }
 public sealed record WorkStep(StepKind Kind, RecipeInfo? Recipe, Need? Material, int Quantity, string Message, int InventoryTarget = 0)
 {
     public static WorkStep Block(string why) => new(StepKind.Blocked, null, null, 0, why);
@@ -165,3 +165,4 @@ public static class QueueSelection
         return ordered.FirstOrDefault(r => planner.NextRecovery(r).Kind != StepKind.Blocked) ?? ordered.FirstOrDefault();
     }
 }
+

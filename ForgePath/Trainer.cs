@@ -3,11 +3,11 @@ using Dalamud.Plugin.Services;
 
 namespace ForgePath;
 
-internal enum Phase { Idle, Plan, SwitchForScan, OpenLog, PrepareCraft, LeaveMenu, Navigate, LandForShop, OpenShop, Buy, WaitBuy, MarketSearch, WaitMarket, WaitMarketBuy, WaitGather, WaitMaterials, WaitCraft, WaitGearset, WaitTravel }
+internal enum Phase { Idle, Plan, SwitchForScan, OpenLog, PrepareCraft, LeaveMenu, Navigate, LandForShop, OpenShop, Buy, WaitBuy, MarketSearch, WaitMarket, WaitMarketBuy, WaitGather, WaitMaterials, WaitCraft, WaitGearset, WaitTravel, NavigateRetainer, WaitRetainer }
 internal sealed record RecipeStatus(RecipeInfo Recipe, bool Complete, bool Eligible, string? Blocked);
 internal sealed record TrainerView(int Level, bool LoggedIn, bool LogReady, int Total, int Completed,
     IReadOnlyList<RecipeStatus> Rows, bool Artisan, bool Nav, bool Gather, bool GatherCompatible,
-    bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History, MaterialReport? Materials = null, int GearCondition = -1, bool ArtisanRepairEnabled = false, uint CurrentJob = 0, bool BlacksmithNotebookReady = false, string ShoppingVendor = "", int ShoppingRemaining = 0, int ShoppingTotal = 0, long MarketSpent = 0, RecipeBand? ActiveSection = null, string PriceStatus = "", IReadOnlyList<MarketDiscount>? Discounts = null);
+    bool Running, bool Paused, bool Travel, string Phase, string Status, string Current, long Spent, IReadOnlyList<string> History, MaterialReport? Materials = null, int GearCondition = -1, bool ArtisanRepairEnabled = false, uint CurrentJob = 0, bool BlacksmithNotebookReady = false, string ShoppingVendor = "", int ShoppingRemaining = 0, int ShoppingTotal = 0, long MarketSpent = 0, RecipeBand? ActiveSection = null, string PriceStatus = "", IReadOnlyList<MarketDiscount>? Discounts = null, bool RetainerReady = false, string RetainerStatus = "", long RetainerItems = 0);
 
 internal sealed class Trainer(
     GameData data, Integrations ipc, Vendor vendor, MarketBoard market, CraftingMenu menu, Configuration config, IPlayerState player,
@@ -23,6 +23,24 @@ internal sealed class Trainer(
     private int marketExtraUsed;
     private uint marketLine;
     private readonly UniversalisQuotes quotes = new();
+    private Dictionary<(uint ItemId, bool Hq), uint> retainerStock = [];
+    private readonly List<MaterialTarget> retainerBatch = [];
+    private readonly Dictionary<uint, int> retainerBefore = [];
+    private bool retainerReady, ownsRetainer;
+    private string retainerStatus = "";
+    private long retainerItems;
+    private DateTime nextRetainerDismount;
+
+    private int RetainerCount(uint id) => config.AutoRetainers && retainerReady ? RetainerStock.Count(retainerStock, id) : 0;
+    private int AvailableIncludingRetainers(uint id) => (int)Math.Min(int.MaxValue, (long)data.Count(id) + RetainerCount(id));
+    private void RefreshRetainers()
+    {
+        retainerStock = [];
+        retainerReady = false;
+        if (!config.AutoRetainers) { retainerStatus = "Retainer priority disabled."; return; }
+        if (!player.IsLoaded || !client.IsLoggedIn) { retainerStatus = "Waiting for character."; return; }
+        retainerReady = ipc.Retainers.TryInventory(player.ContentId, out retainerStock, out retainerStatus);
+    }
     private readonly HashSet<uint> discountDeclined = [];
     private readonly Dictionary<uint, MarketDiscount> discountLines = [];
     private readonly Dictionary<uint, long> discountSpent = [];
@@ -125,7 +143,8 @@ internal sealed class Trainer(
     {
         if (Running) { InspectMaterials(null); return; }
         if (!data.LogReady) { Say("Open the in-game crafting log to preview recipes."); Publish(); return; }
-        var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count, CanBuy, CanGather, CanCraft, CanMarket);
+        RefreshRetainers();
+        var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, AvailableIncludingRetainers, CanBuy, CanGather, CanCraft, CanMarket);
         var candidates = Candidates();
         inspectedBand = null;
         inspectedRecipe = ChooseRoot(planner, candidates);
@@ -160,13 +179,14 @@ internal sealed class Trainer(
     }
     private MaterialPlanner MaterialsPlanner() =>
         new(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count,
-            CanBuy, CanGather, IsGatherable, CanCraft, CanMarket);
+            CanBuy, CanGather, IsGatherable, CanCraft, CanMarket, RetainerCount);
     private MaterialReport BuildMaterials(RecipeInfo recipe) => MaterialsPlanner().Build(recipe);
     private MaterialReport? BuildSection(RecipeBand band) =>
         MaterialsPlanner().BuildSection(band, Candidates());
     private bool SectionMode => !singleRecipe && !repeatRoot && (config.BatchLevelRanges || sessionSectionOnly != null);
     private void UpdateMaterials()
     {
+        if (!ownsRetainer) RefreshRetainers();
         if (!player.IsLoaded || !client.IsLoggedIn) { materialReport = null; return; }
         if (!data.LogReady) return;
         if (inspectedBand is { } preview) { materialReport = BuildSection(preview); return; }
@@ -185,6 +205,7 @@ internal sealed class Trainer(
         Refresh();
         blocked.Clear(); notSold.Clear(); rejectedShops.Clear(); shopRoutes.Clear(); nextTeleportScan = DateTime.MinValue; failedGather.Clear(); gatherFailures.Clear(); retriedCrafts.Clear(); gearsets.Clear(); gatherBatch.Clear(); history.Clear(); spent = marketSpent = 0; marketFailed.Clear(); failedSubcrafts.Clear(); xpRepeats = 0;
         activeSection = inspectedBand = sessionSectionOnly = null; discountDeclined.Clear(); priceStatus = "";
+        retainerItems = 0; retainerBatch.Clear(); retainerBefore.Clear(); RefreshRetainers();
         inspectedRecipe = lastMaterialRecipe = null; materialReport = pendingMaterialReport = waitingMaterialReport = null;
         gatherableCache.Clear();
         root = recipeId is uint id ? data.Recipes.FirstOrDefault(r => r.Id == id) : null;
@@ -249,6 +270,8 @@ internal sealed class Trainer(
         {
             try { action(); } catch (Exception ex) { log.Warning($"ForgePath could not stop {label}: {ex.Message}"); }
         }
+        if (ownsRetainer) Try(ipc.Retainers.Stop, "RetainerReach");
+        ownsRetainer = false; retainerBatch.Clear(); retainerBefore.Clear();
         if (ownsTravel) Try(ipc.StopTravel, "Lifestream");
         if (ownsNav) Try(ipc.StopNav, "vnavmesh");
         if (ownsGather) Try(ipc.StopGather, "GatherBuddy Reborn");
@@ -300,7 +323,7 @@ internal sealed class Trainer(
             if (!ipc.ArtisanLoaded) { Stop("Artisan was unloaded."); return; }
             if (phase != Phase.WaitGather && phase != Phase.WaitCraft && phase != Phase.WaitGearset &&
                 phase != Phase.WaitBuy && phase != Phase.WaitMarketBuy && phase != Phase.WaitTravel && phase != Phase.OpenLog &&
-                phase != Phase.PrepareCraft && phase != Phase.LeaveMenu && phase != Phase.WaitMaterials && ipc.ArtisanBusy)
+                phase != Phase.PrepareCraft && phase != Phase.LeaveMenu && phase != Phase.WaitMaterials && phase != Phase.WaitRetainer && ipc.ArtisanBusy)
             { status = "Waiting for Artisan to become idle."; Publish(); return; }
 
             switch (phase)
@@ -319,6 +342,8 @@ internal sealed class Trainer(
                 case Phase.WaitMarket: WaitMarket(now); break;
                 case Phase.WaitMarketBuy: WaitMarketBuy(now); break;
                 case Phase.WaitGather: WaitGather(now); break;
+                case Phase.NavigateRetainer: NavigateRetainer(now); break;
+                case Phase.WaitRetainer: WaitRetainer(now); break;
                 case Phase.WaitMaterials: WaitMaterials(now); break;
                 case Phase.WaitCraft: WaitCraft(now); break;
                 case Phase.WaitGearset: WaitGearset(now); break;
@@ -406,6 +431,9 @@ internal sealed class Trainer(
 
     private void Plan()
     {
+        if (config.AutoRetainers && ipc.Retainers.Loaded && ipc.Retainers.Busy)
+        { status = "Waiting for an existing RetainerReach task to finish."; return; }
+        RefreshRetainers();
         vendor.ClearRoute();
         ResetShopping();
         RefreshShopRoutes();
@@ -449,6 +477,7 @@ internal sealed class Trainer(
         if (data.EmptySlots == 0) { Pause("Inventory is full. Free a bag slot and resume."); return; }
         if (ipc.ArtisanStopped) { Stop("Artisan has an external stop request. Clear it in Artisan."); return; }
         var planner = new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, data.Count, CanBuy, CanGather, CanCraft, CanMarket);
+        var rankingPlanner = config.AutoRetainers && retainerReady ? new Planner(config.AllowOtherCrafts ? data.AllRecipes : data.Recipes, AvailableIncludingRetainers, CanBuy, CanGather, CanCraft, CanMarket) : planner;
         MaterialReport? sectionReport = null;
         var eligible = Candidates();
         if (SectionMode)
@@ -479,13 +508,13 @@ internal sealed class Trainer(
         if (root == null)
         {
             // Single-recipe and repeat behavior stays unchanged.
-            root = ChooseRoot(planner, eligible);
+            root = ChooseRoot(rankingPlanner, eligible);
             repeatRoot = false;
             if (root == null && sessionSectionOnly == null && config.RepeatForExperience && data.Level < 100 && xpRepeats < config.MaxXpRepeats)
             {
                 // Only when no unblocked first-time recipe is currently eligible. Prefer runnable repeat crafts.
                 root = QueueSelection.Repeat(data.Recipes.Where(r => r.Level >= config.MinRecipeLevel && r.Level <= config.MaxRecipeLevel &&
-                    data.Eligible(r) && data.Complete(r.Id) && !blocked.ContainsKey(r.Id)), planner, config.WaitForMissingMaterials);
+                    data.Eligible(r) && data.Complete(r.Id) && !blocked.ContainsKey(r.Id)), rankingPlanner, config.WaitForMissingMaterials);
                 repeatRoot = root != null;
             }
             if (root == null)
@@ -508,12 +537,29 @@ internal sealed class Trainer(
         }
 
         pending = PlanNext(planner, root);
-        var rootReport = config.AutoBuy && (config.BatchPurchases || config.CompareUniversalis) || pending.Kind is StepKind.Gather or StepKind.Buy or StepKind.Market or StepKind.Blocked
+        var rootReport = config.AutoRetainers || config.AutoBuy && (config.BatchPurchases || config.CompareUniversalis) || pending.Kind is StepKind.Gather or StepKind.Buy or StepKind.Market or StepKind.Blocked
             ? BuildMaterials(root) : null;
         pendingMaterialReport = sectionReport?.Section is { Included.Count: > 0 } && sectionReport.Section.Included.Any(r => r.Id == root.Id)
             ? sectionReport : rootReport;
         if (pendingMaterialReport?.Section != null && inspectedRecipe == null && inspectedBand == null)
             materialReport = pendingMaterialReport;
+        // The inventory report reserves remote stock across the selected section.
+        // Never quote, buy, gather, or craft a missing intermediate until the
+        // entire retainer request has landed in the real player inventory.
+        if (config.AutoRetainers && pendingMaterialReport is { Targets.Count: > 0 })
+        {
+            if (!retainerReady)
+            { Pause(retainerStatus + " Resume after it is ready, or disable retainer priority in Settings."); return; }
+            if (pendingMaterialReport.RetainerTargets.Count > 0)
+            {
+                retainerBatch.Clear();
+                retainerBatch.AddRange(pendingMaterialReport.RetainerTargets);
+                pending = new(StepKind.Retainer, null, null, 0, "Retrieve stored materials first.");
+                SetPhase(Phase.LeaveMenu, 25);
+                Say($"Retainers first: {retainerBatch.Count} material type(s), {retainerBatch.Sum(t => t.Missing)} units requested.");
+                return;
+            }
+        }
         if (pending.Kind == StepKind.Blocked)
         {
             if (config.WaitForMissingMaterials && pendingMaterialReport is { Targets.Count: > 0 })
@@ -564,6 +610,10 @@ internal sealed class Trainer(
         if (ipc.ArtisanStopped) { Pause("Artisan has an external stop request. Clear it, then Resume."); return; }
         switch (pending.Kind)
         {
+            case StepKind.Retainer:
+                SetPhase(Phase.NavigateRetainer, 100);
+                nextRetainerDismount = DateTime.MinValue;
+                return;
             case StepKind.Craft:
                 var recipe = pending.Recipe!;
                 if (data.CurrentJob == recipe.Job) { phase = Phase.Plan; return; }
@@ -612,6 +662,79 @@ internal sealed class Trainer(
                 return;
         }
     }
+    private void NavigateRetainer(DateTime now)
+    {
+        if (now >= deadline) { Pause("Could not reach the Summoning Bell. Stand beside one and Resume."); return; }
+        if (!ipc.Retainers.Loaded) { Pause("RetainerReach was unloaded. Enable it and Resume."); return; }
+        if (ipc.Retainers.Busy) { Pause("RetainerReach already has unrelated work. Finish it and Resume."); return; }
+        if (ipc.GatherCompatible && ipc.GatherBusy || ipc.TravelLoaded && ipc.TravelBusy)
+        { Pause("Another gathering/travel task is running. Finish it and Resume."); return; }
+        if (!LeaveCraftingMenu()) return;
+        if (condition.Any(ConditionFlag.Mounted, ConditionFlag.InFlight))
+        {
+            if (now >= nextRetainerDismount)
+            { data.TryLandOrDismount(); nextRetainerDismount = now.AddSeconds(2); }
+            status = "Landing/dismounting before using the Summoning Bell.";
+            return;
+        }
+        if (!ipc.Retainers.Reachable)
+        {
+            var bell = ipc.Retainers.Nearest();
+            if (bell == null || !bell.IsTargetable || !ipc.NavLoaded)
+            { Pause("Stored materials found. No reachable Summoning Bell here. Move beside one and Resume (no gil spent)."); return; }
+            if (!ipc.NavReady) { status = "Waiting for vnavmesh to load the bell route."; return; }
+            if (ownsNav)
+            {
+                if (!ipc.NavBusy && now - started > TimeSpan.FromSeconds(5))
+                    Pause("Navigation ended before reaching the Summoning Bell. Move closer and Resume.");
+                return;
+            }
+            if (ipc.NavBusy) { Pause("Another vnavmesh path is active. Finish it and Resume."); return; }
+            ownsNav = ipc.MoveNear(bell.Position, false, 2.5f);
+            if (!ownsNav) { Pause("Could not path to the Summoning Bell. Move closer and Resume."); return; }
+            started = now;
+            Say("Walking to the Summoning Bell to retrieve stored materials.");
+            return;
+        }
+        if (ownsNav) { ipc.StopNav(); ownsNav = false; return; }
+        if (ipc.NavLoaded && ipc.NavBusy) { Pause("Stop unrelated navigation before using the bell."); return; }
+        if (!SafeToOpenMenu()) return;
+        RefreshRetainers();
+        if (!retainerReady) { Pause(retainerStatus); return; }
+        if (retainerBatch.All(t => data.Count(t.ItemId) >= t.Target)) { phase = Phase.Plan; return; }
+        var quantities = RetainerStock.Select(retainerBatch, data.Count, retainerStock);
+        // A changed cache must be replanned, not blindly submitted or bought.
+        if (quantities.Count == 0)
+        { Pause("Retainer holdings changed since planning. Refresh AllaganTools and Resume."); return; }
+        retainerBefore.Clear();
+        foreach (var t in retainerBatch) retainerBefore[t.ItemId] = data.Count(t.ItemId);
+        if (!ipc.Retainers.Start(quantities, out var reason))
+        { Pause("RetainerReach could not start: " + reason); return; }
+        ownsRetainer = true;
+        SetPhase(Phase.WaitRetainer, 600);
+        Say($"RetainerReach retrieving {quantities.Values.Sum(q => (long)q)} requested units across all retainers.");
+    }
+
+    private void WaitRetainer(DateTime now)
+    {
+        if (!ipc.Retainers.Loaded) { Pause("RetainerReach was unloaded during retrieval. Verify inventory before resuming."); return; }
+        if (now >= deadline) { Pause("RetainerReach retrieval timed out. Check retainer UI and bags before resuming."); return; }
+        if (ipc.Retainers.Busy) { status = "RetainerReach: " + ipc.Retainers.State; return; }
+        if (condition.Any(ConditionFlag.OccupiedInEvent, ConditionFlag.Casting))
+        { status = "Waiting for the retainer interface to close."; return; }
+        ownsRetainer = false;
+        long received = retainerBefore.Sum(x => (long)Math.Max(0, data.Count(x.Key) - x.Value));
+        retainerItems += received;
+        bool fulfilled = retainerBatch.All(t => data.Count(t.ItemId) >= t.Target);
+        retainerBatch.Clear(); retainerBefore.Clear();
+        RefreshRetainers();
+        if (!fulfilled || ipc.Retainers.State is "Error" or "Aborted")
+        { Pause($"RetainerReach retrieved {received} units, but a target was not confirmed. {ipc.Retainers.Error} Refresh retainer data and Resume."); return; }
+        Say($"Retainer retrieval verified: {received} units received. Rechecking remaining shortages before shopping.");
+        needsBlacksmithScan = true;
+        phase = Phase.Plan;
+    }
+
     // A recipe log can keep the character in the preparing-to-craft stance.
     // Close it before navigation, gathering or a gearset change, then let the
     // game finish standing up. Never close an active synthesis.
@@ -730,7 +853,7 @@ internal sealed class Trainer(
     private int PrepareOptimizedShopping(MaterialReport? report)
     {
         if (report == null || root == null || pending == null ||
-            report.Targets.Any(t => t.Source == MaterialSource.Manual) ||
+            report.RetainerTargets.Count > 0 || report.Targets.Any(t => t.Source == MaterialSource.Manual) ||
             (report.Section == null && !config.BatchPurchases && !config.CompareUniversalis)) return 0;
         var targets = report.VendorTargets.Where(t => !notSold.Contains(t.ItemId) && data.Count(t.ItemId) < t.Target).ToArray();
         var routes = targets.SelectMany(t => vendor.FindRoutes(t.ItemId, rejectedShops,
@@ -1310,6 +1433,9 @@ internal sealed class Trainer(
             (ipc.NavLoaded && ipc.NavBusy) || (ipc.GatherCompatible && ipc.GatherBusy)) return;
         if (!repeatRoot && data.Complete(root.Id)) { phase = Phase.Plan; return; }
         if (waitingExternalOnly) { phase = Phase.Plan; return; }
+        RefreshRetainers();
+        if (config.AutoRetainers && retainerReady && waitingMaterialReport?.Targets.Any(t => RetainerCount(t.ItemId) > 0) == true)
+        { phase = Phase.Plan; return; }
         if (!data.LogReady)
         {
             // The current report has exact inventory targets from the last
@@ -1463,7 +1589,7 @@ internal sealed class Trainer(
         bool logReady = player.IsLoaded && client.IsLoggedIn && data.LogReady;
         View = new TrainerView(level, player.IsLoaded && client.IsLoggedIn, logReady, rows.Count,
             rows.Count(r => r.Complete), rows, ipc.ArtisanLoaded, ipc.NavLoaded, ipc.GatherLoaded, ipc.GatherCompatible,
-            Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray(), materialReport, gearCondition, repairEnabled, data.CurrentJob, menu.ReadyForJob(GameData.BlacksmithJob), shoppingVisit?.Route.Offer.NpcName ?? "", purchaseBatch.Count, shoppingVisit?.Targets.Count ?? 0, marketSpent, activeSection, priceStatus, discountLines.Values.ToArray());
+            Running, Paused, ipc.TravelLoaded, phase.ToString(), status, root?.Name ?? "—", spent, history.ToArray(), materialReport, gearCondition, repairEnabled, data.CurrentJob, menu.ReadyForJob(GameData.BlacksmithJob), shoppingVisit?.Route.Offer.NpcName ?? "", purchaseBatch.Count, shoppingVisit?.Targets.Count ?? 0, marketSpent, activeSection, priceStatus, discountLines.Values.ToArray(), retainerReady, retainerStatus, retainerItems);
     }
 }
 

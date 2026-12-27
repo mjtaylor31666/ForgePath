@@ -342,5 +342,30 @@ var parsedQuotes = UniversalisQuotes.Parse(quoteDoc.RootElement,63,[10u],quoteNo
 Check(parsedQuotes[10].Count==1 && parsedQuotes[10][0].Cost==263, "Use current-world valid Universalis listing only");
 Check(UniversalisQuotes.Parse(quoteDoc.RootElement,64,[10u],quoteNow).Count==0, "Never compare another world's price");
 Check(UniversalisQuotes.Parse(quoteDoc.RootElement,63,[10u],quoteNow.AddHours(1)).Count==0, "Stale quote falls back to NPC");
+// Retainer-first planning across roots, subcrafts and partial stock.
+var retainerBag = new Dictionary<uint,int> { [10] = 1 };
+var remoteStock = new Dictionary<(uint ItemId, bool Hq), uint> { [(10,false)] = 2, [(10,true)] = 1 };
+var retainerRecipe = R(700, 800, N(10, 5));
+var retainerPlanner = new MaterialPlanner([retainerRecipe], id => retainerBag.GetValueOrDefault(id),
+    _ => true, _ => true, _ => true, _ => true, _ => true, id => RetainerStock.Count(remoteStock,id));
+var retainerReport = retainerPlanner.Build(retainerRecipe);
+Check(retainerReport.RetainerTargets.Single().Missing == 3 && retainerReport.VendorTargets.Single().Missing == 1,
+    "Retainer stock is reserved before vendors/gathering/market");
+var selectedPull = RetainerStock.Select(retainerReport.RetainerTargets, id => retainerBag.GetValueOrDefault(id), remoteStock);
+Check(selectedPull[(10,false)] == 2 && selectedPull[(10,true)] == 1, "Retrieve NQ before HQ and only requested quantities");
+retainerBag[10] = 3;
+selectedPull = RetainerStock.Select(retainerReport.RetainerTargets, id => retainerBag.GetValueOrDefault(id), remoteStock);
+Check(selectedPull.Count == 1 && selectedPull[(10,false)] == 1, "Live bags reduce planned retainer request");
+retainerBag[10] = 4; remoteStock.Clear();
+Check(retainerPlanner.Build(retainerRecipe).VendorTargets.Single().Missing == 1, "Replan verified withdrawals before buying remaining shortage");
+var twoRoots = new[] { R(701, 801, N(10, 2)), R(702, 802, N(10, 2)) };
+var sharedRetainers = new MaterialPlanner(twoRoots, _ => 0, _ => true, _ => false, _ => false, _ => true, null, id => id == 10 ? 3 : 0)
+    .BuildSection(RecipeBand.ForLevel(10), twoRoots)!;
+Check(sharedRetainers.RetainerTargets.Single().Missing == 3 && sharedRetainers.VendorTargets.Single().Missing == 1,
+    "A level section cannot allocate the same retainer item twice");
+var retainerChild = new MaterialPlanner([blade, ingot], id => id == 11 ? 1 : 0, _ => false, _ => false, _ => false, _ => true, null, id => id == 10 ? 2 : 0).Build(blade);
+Check(retainerChild.Crafts.Count == 1 && retainerChild.RetainerTargets.Single().ItemId == 10, "Stored intermediates avoid unnecessary subcrafts");
+var nestedRetainer = new MaterialPlanner([blade, ingot], id => id == 11 ? 1 : 0, _ => false, _ => false, _ => false, _ => true, null, id => id == 12 ? 6 : 0).Build(blade);
+Check(nestedRetainer.RetainerTargets.Single().Missing == 6 && nestedRetainer.Crafts.Count == 2, "Scan retainer raw materials for recursive subcrafts");
 Console.WriteLine($"{checks} planner, crafting-handoff and material-export checks passed.");
 

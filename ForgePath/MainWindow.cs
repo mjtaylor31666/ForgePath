@@ -79,6 +79,7 @@ internal sealed class MainWindow : Window
             Dependency("Artisan", v.Artisan);
             Dependency("vnavmesh", v.Nav);
             Dependency("GBR", v.GatherCompatible);
+            if (plugin.Config.AutoRetainers) Dependency("RetainerReach", v.RetainerReady);
             ImGui.EndChild();
             ImGui.SameLine();
             ImGui.BeginChild("##forgepath-content", new Vector2(0, 0));
@@ -129,6 +130,11 @@ internal sealed class MainWindow : Window
         ImGui.Text($"Materials & travel budget • {v.Spent:N0} / {budget:N0} gil");
         ImGui.ProgressBar(budget > 0 ? Math.Clamp((float)v.Spent / budget, 0, 1) : 0, new Vector2(-1, 0),
             budget > 0 ? $"{Math.Max(0, budget - v.Spent):N0} gil remaining" : "Purchases disabled (zero budget)");
+        if (plugin.Config.AutoRetainers)
+        {
+            ImGui.TextColored(v.RetainerReady ? good : warn, $"Retainers first • {v.RetainerItems:N0} units retrieved");
+            ImGui.TextWrapped(v.RetainerStatus);
+        }
         if (plugin.Config.AutoMarket) ImGui.TextDisabled($"Market Board: {v.MarketSpent:N0} / {plugin.Config.MarketBudget:N0} gil (included above)");
         if (v.GearCondition >= 0)
         {
@@ -352,9 +358,9 @@ internal sealed class MainWindow : Window
                 ImGui.TableNextColumn(); ImGui.TextColored(warn, row.Missing.ToString());
                 ImGui.TableNextColumn(); ImGui.TextUnformatted(row.Target.ToString());
                 ImGui.TableNextColumn();
-                var discount = v.Discounts?.FirstOrDefault(d => d.Target.ItemId == row.ItemId);
+                var discount = row.Source == MaterialSource.Vendor ? v.Discounts?.FirstOrDefault(d => d.Target.ItemId == row.ItemId) : null;
                 ImGui.TextColored(row.Source == MaterialSource.Manual ? warn : accent, discount != null ? "Market (save)" :
-                    row.Source == MaterialSource.Manual && row.Gatherable ? "Gather manually" : row.Source.ToString());
+                    row.Source == MaterialSource.Retainer ? "RetainerReach" : row.Source == MaterialSource.Manual && row.Gatherable ? "Gather manually" : row.Source.ToString());
                 if (discount != null && ImGui.IsItemHovered())
                 {
                     ImGui.BeginTooltip();
@@ -438,6 +444,8 @@ internal sealed class MainWindow : Window
         ImGui.TextDisabled("This button changes Artisan's persistent repair settings.");
 
         ImGui.Spacing(); ImGui.Separator(); ImGui.Text("Materials");
+        changed |= Check("Retrieve stored materials first (RetainerReach)", c.AutoRetainers, x => c.AutoRetainers = x);
+        if (c.AutoRetainers) ImGui.TextWrapped("Requires RetainerReach and AllaganTools with scanned inventories. Uses nearby Summoning Bells; pauses if none are reachable. RetainerReach may withdraw whole stacks.");
         changed |= Check("Buy missing materials from NPC gil shops", c.AutoBuy, x => c.AutoBuy = x);
         changed |= Check("Group missing materials into shop visits", c.BatchPurchases, x => c.BatchPurchases = x);
         changed |= Check("Batch all unfinished recipes in each 5-level section", c.BatchLevelRanges, x => c.BatchLevelRanges = x);

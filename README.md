@@ -3,7 +3,7 @@
 
 ForgePath is a development-stage, independently created Dalamud plugin. It reads your character's normal Blacksmith crafting notebook and plans first-time syntheses using your actual job level, recipe unlocks, crafting-log completion and inventory. It coordinates existing third-party plugins rather than implementing crafting or gathering rotations itself.
 
-**Status:** Development release, v0.3.3.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required.
+**Status:** Development source, v0.3.8.0. The C# source and build pipeline are available; check GitHub Actions for compiler/test results. Live in-game testing is still required.
 
 ## In-game interface
 
@@ -32,6 +32,7 @@ Enter `/forgepath` to open the window. The redesigned slate-and-teal interface u
 | [Artisan](https://github.com/PunishXIV/Artisan) | Performs one synthesis per request, using Artisan's configured crafting solver. |
 | [vnavmesh](https://github.com/awgil/ffxiv_navmesh) | Walks to the selected gil vendor in the current territory. |
 | [GatherBuddy Reborn](https://github.com/FFXIV-CombatReborn/GatherBuddyReborn) | Gathers missing supported materials using a temporary gather-only list. |
+| [RetainerReach](https://github.com/XivHub/RetainerReach) + AllaganTools (InventoryTools) | Checks cached retainer item pages and batches material withdrawals before other acquisition. |
 | [Lifestream](https://github.com/NightmareXIV/Lifestream) — optional | If enabled in Settings, handles teleport to Limsa and the Aftcastle aethernet connection. Ordinary attuned-zone shop teleports are handled separately, with their displayed fees reserved in the shop budget. |
 
 ForgePath first uses GBR's documented Automation IPC v1, including AutoGather.StartList, status and stop. Older versions can use the signature-checked gather-only bridge. Gearsets and gathering jobs/areas must already be unlocked and configured.
@@ -227,3 +228,11 @@ See [TESTING.md](TESTING.md) for the planned verification sequence.
 - Crafting Log includes level sections with completion counts, Preview section materials, and Train this section. The Materials page lists combined inventory targets, deferred recipes, and Artisan/GBR exports. Trainer shows active section progress.
 - Compare Universalis uses the public current-world API in asynchronous batches of up to 50 IDs, caches results for five minutes and ignores quotes more than 30 minutes old. It sends only the world ID and public item IDs, not character identifiers. Compares full purchasable stacks, quantity, tax and the one-time market teleport fee against the cheapest known reachable NPC material cost. Conservatively excludes uncertain avoided NPC teleport savings. If multiple discounted items justify a visit, purchases all of them at the board (and market-only requirements if eligible).
 - A Universalis quote is advisory; never buys a quoted listing ID. Rechecks exact live market listings, stack and price limits and strict discounted spend caps before purchase; if the price changes, stock disappears, quotes fail, or the total is not cheaper, fall back to NPCs. Market fallback for items not available through vendors, gathering or crafting remains.
+
+### v0.3.8 RetainerReach first
+
+- **Retrieve stored materials first (RetainerReach)** is enabled by default in Settings → Materials. Install RetainerReach from `https://plugins.xivhub.net/pluginmaster.json` and enable its AllaganTools (InventoryTools) dependency. Open/scan each retainer in AllaganTools at least once; keep its cached inventory current. The public inventory IPC is version 1, checked against RetainerReach 0.11.4 source.
+- ForgePath plans the current recipe or eligible unfinished five-level section using live bags first, then available NQ/HQ retainer stock, then normal vendor/gather/subcraft/market sources. Shared reservation avoids counting the same stored unit twice. Retainer rows show the desired pull separately from any residual purchase/gather target.
+- Close the crafting notebook, approach a visible nearby Summoning Bell with vnavmesh when necessary, then submit a single item-ID/quality batch via RetainerReach's signature-checked public planner and launcher. Its scheduler handles visiting multiple retainers. No remote or cross-zone bell travel is implemented: if no bell is visible/reachable, move beside one and Resume. RetainerReach owns all actual withdrawal operations; its native implementation may withdraw an entire stack despite requesting a smaller amount.
+- Confirm live bag quantities after RetainerReach finishes and its UI settles. Rebuild the material plan, compare Universalis vs NPC prices only for remaining vendor shortages, and continue the normal gathering/crafting workflow. No gil is spent on withdrawals. A failed/unconfirmed pull pauses rather than attempting speculative purchases or repeated withdrawals. Unavailable dependencies pause missing-material work; disable retainer priority to use the old sourcing flow.
+- RetainerReach reports cached normal item pages, not retainer crystals, market listings, equipped gear or gil. An initialized but empty cache cannot be distinguished from an actually empty retainer; scan all retainers before running if you want accurate savings. Compatibility and real in-game withdrawal/navigation need live testing; the upstream public withdrawal methods are not a stable IPC.

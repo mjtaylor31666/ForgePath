@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace ForgePath;
 
-public enum MaterialSource { Vendor, Gather, Market, Manual }
+public enum MaterialSource { Vendor, Gather, Market, Manual, Retainer }
 public sealed record MaterialTarget(uint ItemId, string Name, int Have, int Missing, int Target,
     MaterialSource Source, bool Gatherable);
 public sealed record PlannedCraft(RecipeInfo Recipe, int Quantity);
@@ -22,6 +22,8 @@ public sealed record MaterialReport(RecipeInfo Recipe, IReadOnlyList<MaterialTar
         ExpandedList = Crafts.SelectMany(x => Enumerable.Repeat(x.Recipe.Id, x.Quantity)),
         SkipIfEnough = false, IsPremade = false
     });
+
+    public IReadOnlyList<MaterialTarget> RetainerTargets => Targets.Where(t => t.Source == MaterialSource.Retainer).ToArray();
 
     public IReadOnlyList<MaterialTarget> VendorTargets => Targets.Where(t => t.Source == MaterialSource.Vendor).ToArray();
 
@@ -58,7 +60,7 @@ public sealed record MaterialReport(RecipeInfo Recipe, IReadOnlyList<MaterialTar
 /// <summary>Inventory-aware expansion of one root craft. Reserves sibling ingredients
 /// before descending and consumes existing stock only once across all subcrafts.</summary>
 public sealed class MaterialPlanner(IReadOnlyList<RecipeInfo> recipes, Func<uint, int> count,
-    Func<uint, bool> canBuy, Func<uint, bool> canGather, Func<uint, bool> gatherable, Func<RecipeInfo, bool> eligible, Func<uint, bool>? canMarket = null)
+    Func<uint, bool> canBuy, Func<uint, bool> canGather, Func<uint, bool> gatherable, Func<RecipeInfo, bool> eligible, Func<uint, bool>? canMarket = null, Func<uint, int>? retainerCount = null)
 {
     private readonly ILookup<uint, RecipeInfo> byResult = recipes.ToLookup(x => x.ResultId);
     private int expansions;
@@ -66,9 +68,10 @@ public sealed class MaterialPlanner(IReadOnlyList<RecipeInfo> recipes, Func<uint
     private sealed class State
     {
         public Dictionary<uint, int> Stock = [];
+        public Dictionary<uint, (Need Need, int Quantity)> Retainer = [];
         public Dictionary<uint, (Need Need, int Missing, MaterialSource Source)> Missing = [];
         public List<PlannedCraft> Crafts = [];
-        public State Copy() => new() { Stock = new(Stock), Missing = new(Missing), Crafts = new(Crafts) };
+        public State Copy() => new() { Stock = new(Stock), Retainer = new(Retainer), Missing = new(Missing), Crafts = new(Crafts) };
         public int ManualUnits => Missing.Values.Where(x => x.Source == MaterialSource.Manual).Sum(x => x.Missing);
     }
 
@@ -115,9 +118,15 @@ public sealed class MaterialPlanner(IReadOnlyList<RecipeInfo> recipes, Func<uint
         var targets = state.Missing.Values.Select(x =>
         {
             int have = Math.Max(0, count(x.Need.ItemId));
-            return new MaterialTarget(x.Need.ItemId, x.Need.Name, have, x.Missing, checked(have + x.Missing),
+            int fromRetainer = state.Retainer.GetValueOrDefault(x.Need.ItemId).Quantity;
+            return new MaterialTarget(x.Need.ItemId, x.Need.Name, have, x.Missing, checked(have + fromRetainer + x.Missing),
                 x.Source, gatherable(x.Need.ItemId));
-        }).OrderBy(x => x.Source).ThenBy(x => x.Name).ToArray();
+        }).Concat(state.Retainer.Values.Select(x =>
+        {
+            int have = Math.Max(0, count(x.Need.ItemId));
+            return new MaterialTarget(x.Need.ItemId, x.Need.Name, have, x.Quantity,
+                checked(have + x.Quantity), MaterialSource.Retainer, false);
+        })).OrderBy(x => x.Source == MaterialSource.Retainer ? -1 : (int)x.Source).ThenBy(x => x.Name).ToArray();
         var grouped = state.Crafts.GroupBy(x => x.Recipe.Id)
             .Select(g => new PlannedCraft(g.First().Recipe, g.Sum(x => x.Quantity))).ToArray();
         // Repeated intermediates may acquire dependencies on a later branch.
@@ -164,6 +173,17 @@ public sealed class MaterialPlanner(IReadOnlyList<RecipeInfo> recipes, Func<uint
         {
             if (firstShortage == 0) continue;
             int shortage = Take(state, need.ItemId, firstShortage);
+            if (shortage == 0) continue;
+            // Reserve retainer quantities separately from live bags; each unit
+            // can be allocated just once across the whole section/subcraft tree.
+            int alreadyReserved = state.Retainer.GetValueOrDefault(need.ItemId).Quantity;
+            int available = Math.Max(0, (retainerCount?.Invoke(need.ItemId) ?? 0) - alreadyReserved);
+            int retrieve = Math.Min(shortage, available);
+            if (retrieve > 0)
+            {
+                state.Retainer[need.ItemId] = (need, checked(alreadyReserved + retrieve));
+                shortage -= retrieve;
+            }
             if (shortage == 0) continue;
             if (canBuy(need.ItemId)) { AddMissing(state, need, shortage, MaterialSource.Vendor); continue; }
             if (canGather(need.ItemId)) { AddMissing(state, need, shortage, MaterialSource.Gather); continue; }

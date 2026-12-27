@@ -8,6 +8,7 @@ public sealed class Configuration : IPluginConfiguration
 {
     public int Version { get; set; } = 1;
     public int BlacksmithGearset { get; set; } = 0;
+    public bool AutoRetainers { get; set; } = true;
     public bool AutoBuy { get; set; } = true;
     public bool AutoMarket { get; set; } = true;
     public int MarketBudget { get; set; } = 10000;

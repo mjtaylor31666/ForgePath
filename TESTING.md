@@ -116,3 +116,14 @@
 - Preview a section and check aggregated quantities. Start automatic training: observe active range progress, grouped NPC shop visits, and rechecking after each purchase/craft. Verify higher levels unlocking do not interrupt the active section. Try a single selected recipe and disable section batching.
 - Try an inexpensive NPC item with a lower market price, compare full stacks and tax and the board travel fee. Test cheaper-per-unit oversized stacks, market price changes, stale/failed quote responses, another world, and multiple discounted items sharing one market visit. Confirm no purchase uses a Universalis listing ID and no amount exceeds either gil limit. Test a partial/insufficient budget and check fallback to current recipe; vendor and market failures are logged.
 - Verify UI progress, range dropdown, preview, per-material market tooltip, and combined export. Live in-game behavior and rate-limit recovery still require client validation.
+
+## v0.3.8 RetainerReach-first validation
+
+Offline cases: full/partial cached retainer stock, NQ-before-HQ, bag changes before retrieval, verified replan, shared section reservations, stored intermediates and nested raw ingredients.
+
+Live client checklist (requires RetainerReach 0.11.4-compatible API, AllaganTools and a Summoning Bell):
+- Scan retainers, place needed normal items on two retainers, choose an incomplete 5-level section. The Materials list separates RetainerReach pulls and residual quantities; Activity must show retrieval before any quote/purchase/gather.
+- Stand by a bell; ensure a single batch withdraws from both retainers. Confirm actual bag targets and verify no extra shopping for items retrieved. Whole-stack overshoot should be accounted for by replanning live bags.
+- Start with a visible bell out of range; confirm the local vnavmesh route and interaction, and pause/resume without a nearby bell. Check missing/disabled AllaganTools and incompatible API behavior.
+- Test partial cache, a stale cache, full inventory, external active retrieval, and Pause/End mid-batch. No unconfirmed transaction should be followed by automated shopping. Test no-retainer-stock fallback with fresh scans.
+- Confirm the same behavior for single recipe, XP repeat and cross-job subcraft; verify the crafting notebook reopens and the existing gil budget is preserved.
